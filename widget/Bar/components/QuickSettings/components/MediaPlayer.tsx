@@ -21,7 +21,6 @@ import { scaled } from "$shell/options"
 
 const { START, CENTER, END } = Gtk.Align
 const { VERTICAL } = Gtk.Orientation
-const { COVER } = Gtk.ContentFit
 const { PLAYING } = AstalMpris.PlaybackStatus
 const { PLAYLIST, TRACK, NONE, UNSUPPORTED: loop_unsupported } = AstalMpris.Loop
 const { ON, OFF, UNSUPPORTED: shuffle_unsupported } = AstalMpris.Shuffle
@@ -97,7 +96,11 @@ export function MediaPlayer({ player }: { player: AstalMpris.Player }) {
 	const art_url = createBinding(player, "artUrl")
 	const cover_uri = createComputed(() => art_url() || cover_art() || "")
 	const selected_cover = createComputed(() =>
-		create_texture_accessor(cover_uri(), decode_size(cover_size())),
+		create_texture_accessor(
+			cover_uri(),
+			decode_size(cover_size() * 2),
+			"contain",
+		),
 	)
 	const cover_texture = createComputed(() => selected_cover()())
 	const has_cover_art = cover_texture.as((texture) => texture !== null)
@@ -179,16 +182,14 @@ export function MediaPlayer({ player }: { player: AstalMpris.Player }) {
 
 	return (
 		<box class="player" vexpand={false}>
-			<Gtk.Picture
+			<Gtk.Image
 				class="cover-art"
 				visible={has_cover_art}
-				widthRequest={cover_size}
-				heightRequest={cover_size}
+				pixelSize={cover_size}
+				overflow={Gtk.Overflow.HIDDEN}
 				halign={CENTER}
 				valign={CENTER}
 				paintable={cover_texture.as((texture) => texture as Gdk.Paintable)}
-				contentFit={COVER}
-				canShrink
 			/>
 
 			<box orientation={VERTICAL}>

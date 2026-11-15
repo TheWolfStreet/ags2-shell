@@ -1,10 +1,14 @@
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
 import test from "node:test"
 import { load_module } from "../load_module.ts"
 import * as result from "../../lib/result.ts"
 import * as icons from "../../lib/icons.ts"
 import {
 	accessor,
+	available,
+	xvfb_args,
+	compile_styles,
 	create_binding,
 	glib_clock as fake_glib,
 	for_node,
@@ -952,7 +956,7 @@ const PAUSED = 1
 const LOOP = { NONE: 0, TRACK: 1, PLAYLIST: 2, UNSUPPORTED: 3 }
 const SHUFFLE = { ON: 0, OFF: 1, UNSUPPORTED: 2 }
 
-async function media_fixture() {
+async function media_fixture({ scale = 100 } = {}) {
 	const cleanups: (() => void)[] = []
 	const clock = fake_glib()
 	const time = await load_module("lib/time.ts", {
@@ -965,8 +969,8 @@ async function media_fixture() {
 				Gtk: {
 					Align: { START: 0, CENTER: 1, END: 2 },
 					Orientation: { VERTICAL: 1 },
-					ContentFit: { COVER: 1 },
-					Picture: "picture",
+					Image: "image",
+					Overflow: { HIDDEN: 1 },
 				},
 				Gdk: {},
 			},
@@ -983,10 +987,12 @@ async function media_fixture() {
 			"gi://GLib": { default: {} },
 			"gi://Pango": { default: { EllipsizeMode: { END: 3 } } },
 			"$lib/textures": {
-				create_texture_accessor: (uri: string, size: number) =>
-					accessor(() => (uri ? `${uri}@${size}` : null)),
+				create_texture_accessor: (uri: string, size: number, fit: string) =>
+					accessor(() => (uri ? `${uri}@${size}:${fit}` : null)),
 			},
-			"$shell/options": { scaled: (px: number) => accessor(() => px) },
+			"$shell/options": {
+				scaled: (px: number) => accessor(() => (px * scale) / 100),
+			},
 		},
 	)
 	return { MediaPlayer, clock, cleanups }
@@ -1037,7 +1043,7 @@ function media_parts(root) {
 		slider: find(root, (node) => node.type === "slider"),
 		position: find(root, (node) => node.props.class === "position"),
 		remaining: find(root, (node) => node.props.class === "length"),
-		cover: find(root, (node) => node.type === "picture"),
+		cover: find(root, (node) => node.props.class === "cover-art"),
 		shuffle: buttons[0],
 		previous: buttons[1],
 		play: buttons[2],
@@ -1121,7 +1127,12 @@ test("media controls cycle loop and shuffle and forward transport", async () => 
 		["Untitled", "Unknown Artist"],
 	)
 	assert.equal(
-		read(find(ui.root, (node) => node.type === "image").props.iconName),
+		read(
+			find(
+				ui.root,
+				(node) => node.type === "image" && node.props.iconName !== undefined,
+			).props.iconName,
+		),
 		icon.fallback.audio,
 	)
 })
@@ -1175,14 +1186,189 @@ test("media cover art prefers the art url and hides without a texture", async ()
 	const m = await media_fixture()
 	const p = player({ coverArt: "file:///cover.png" })
 	const ui = media_parts(m.MediaPlayer({ player: p }))
-	assert.equal(ui.cover.props.paintable(), "file:///cover.png@128")
+	assert.equal(ui.cover.type, "image")
+	assert.equal(ui.cover.props.pixelSize(), 100)
+	assert.equal(ui.cover.props.overflow, 1)
+	assert.equal(ui.cover.props.paintable(), "file:///cover.png@256:contain")
 	assert.equal(ui.cover.props.visible(), true)
 	p.artUrl = "https://art"
-	assert.equal(ui.cover.props.paintable(), "https://art@128")
+	assert.equal(ui.cover.props.paintable(), "https://art@256:contain")
 	p.artUrl = ""
 	p.coverArt = ""
 	assert.equal(ui.cover.props.visible(), false)
 })
+
+test(
+	"native media artwork stays square, rounded and aspect-fitted with anchored controls",
+	{ skip: !available("gjs") || !available("xvfb-run") || !available("sass") },
+	async () => {
+		const compiled = compile_styles()
+		const properties = [
+			"class",
+			"orientation",
+			"halign",
+			"valign",
+			"hexpand",
+			"vexpand",
+			"visible",
+			"sensitive",
+			"label",
+			"wrap",
+			"ellipsize",
+			"lines",
+			"maxWidthChars",
+			"pixelSize",
+			"overflow",
+			"iconName",
+		]
+		function layout(node) {
+			return {
+				type: node.type,
+				props: Object.fromEntries(
+					properties
+						.filter((key) => node.props[key] !== undefined)
+						.map((key) => [key, read(node.props[key])]),
+				),
+				children: node.children.map(layout),
+			}
+		}
+		const layouts: { size: number; root: ReturnType<typeof layout> }[] = []
+		const dimensions = [
+			[256, 256],
+			[512, 288],
+			[288, 512],
+			[1024, 768],
+			[768, 1024],
+			[1, 1],
+			[2, 1],
+			[1, 2],
+			[64, 64],
+			[8192, 1],
+			[1, 8192],
+			[4096, 2160],
+			[2160, 4096],
+			[4096, 4096],
+		]
+		for (const scale of [100, 150, 200]) {
+			const m = await media_fixture({ scale })
+			const root = m.MediaPlayer({
+				player: player({ coverArt: "/cover", length: 180 }),
+			})
+			layouts.push({ size: scale, root: layout(root) })
+			m.cleanups.forEach((cleanup) => cleanup())
+		}
+		const script = `
+imports.gi.versions.Gtk = "4.0"
+const { Gtk, Gdk, Gsk, GLib } = imports.gi
+Gtk.init()
+const css = new Gtk.CssProvider()
+css.load_from_string(${JSON.stringify(compiled)} + "\\n* { --font-name: Sans; --font-size: 12px; --fg: white; --bg: #222; --widget-bg: rgba(255,255,255,0.06); --border-width: 1px; --border-color: #555; --padding: 8px; --spacing: 6px; --radius: 12px; --scale: 1; --transition: 0ms; }")
+Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, 600)
+function build(node) {
+    let widget
+    if (node.type === "slider") {
+        widget = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 1, 0.01)
+        widget.set_draw_value(false)
+    } else {
+        const constructors = { box: Gtk.Box, image: Gtk.Image, label: Gtk.Label, button: Gtk.Button }
+        widget = new constructors[node.type]()
+    }
+    for (const [key, original] of Object.entries(node.props)) {
+        if (key === "class") widget.set_css_classes(original.split(" ").filter(Boolean))
+        else {
+            const value = key === "halign" || key === "valign" ? [Gtk.Align.START, Gtk.Align.CENTER, Gtk.Align.END][original] : original
+            widget.set_property(key.replace(/[A-Z]/g, letter => "-" + letter.toLowerCase()), value)
+        }
+    }
+    for (const child of node.children) {
+        if (node.type === "box") widget.append(build(child))
+        else widget.set_child(build(child))
+    }
+    return widget
+}
+function settle() {
+    const loop = new GLib.MainLoop(null, false)
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => { loop.quit(); return GLib.SOURCE_REMOVE })
+    loop.run()
+}
+function check(value, message) { if (!value) throw new Error(message) }
+let checked = 0
+for (const {size, root} of ${JSON.stringify(layouts)}) {
+    const widget = build(root)
+    const cover = widget.get_first_child()
+    const metadata = widget.get_last_child()
+    const artist = metadata.get_first_child().get_next_sibling()
+    const media = new Gtk.Box({ css_classes: ["media"] })
+    media.append(widget)
+    const quicksettings = new Gtk.Box({ css_classes: ["quicksettings"] })
+    quicksettings.append(media)
+    const window = new Gtk.Window({ name: "quicksettings", default_width: 800, child: quicksettings })
+    window.present()
+    let initial
+    for (const [width, height] of ${JSON.stringify(dimensions)}) {
+        const bytes = new Uint8Array(width * height * 4)
+        bytes.fill(255)
+        const texture = Gdk.MemoryTexture.new(width, height, Gdk.MemoryFormat.R8G8B8A8, bytes, width * 4)
+        cover.set_from_paintable(texture)
+        settle()
+        check(cover.get_width() === size && cover.get_height() === size, "Artwork escaped its square: " + size + " " + cover.get_width() + "x" + cover.get_height())
+        const geometry = [widget.get_height(), metadata.get_width(), metadata.get_height(), artist.get_height()]
+        if (!initial) initial = geometry
+        check(JSON.stringify(geometry) === JSON.stringify(initial), "Artwork ratio changed the text/control layout: " + geometry + " vs " + initial)
+        const [cover_inside, cover_bounds] = cover.compute_bounds(widget)
+        const [title_inside, title_bounds] = metadata.get_first_child().compute_bounds(widget)
+        const [controls_inside, controls_bounds] = metadata.get_last_child().compute_bounds(widget)
+        check(cover_inside && title_inside && controls_inside, "Player bounds are unavailable")
+        check(Math.abs(title_bounds.get_y() - cover_bounds.get_y()) < 0.01, "Title lost its top anchor")
+        check(Math.abs(controls_bounds.get_y() + controls_bounds.get_height() - cover_bounds.get_y() - cover_bounds.get_height()) < 0.01, "Controls lost their bottom anchor")
+        const snapshot = new Gtk.Snapshot()
+        Gtk.WidgetPaintable.new(cover).snapshot(snapshot, size, size)
+        let textures = 0
+        let rounded = false
+        function visit(node) {
+            if (!node) return
+            check(node.get_node_type() !== Gsk.RenderNodeType.BLUR_NODE, "Artwork was blurred")
+            if (node.get_node_type() === Gsk.RenderNodeType.ROUNDED_CLIP_NODE) rounded = true
+            if (node.get_node_type() === Gsk.RenderNodeType.TEXTURE_NODE || node.get_node_type() === Gsk.RenderNodeType.TEXTURE_SCALE_NODE) {
+                const bounds = node.get_bounds()
+                check(Math.abs((bounds.get_width() / bounds.get_height()) / (width / height) - 1) < 0.01, "Artwork was stretched or cropped")
+                check(bounds.get_width() <= size && bounds.get_height() <= size, "Artwork overflowed")
+                check(Math.abs(Math.max(bounds.get_width(), bounds.get_height()) - size) < 0.01, "Artwork did not fill the square along its long edge")
+                check(node.get_texture() === texture, "Artwork was replaced by a pre-blurred or padded texture")
+                textures++
+            }
+            if (typeof node.get_n_children === "function") {
+                for (let i = 0; i < node.get_n_children(); i++) visit(node.get_child(i))
+            } else if (typeof node.get_child === "function") visit(node.get_child())
+        }
+        visit(snapshot.to_node())
+        check(textures === 1, "Artwork did not render exactly once: " + textures)
+        check(cover.get_overflow() === Gtk.Overflow.HIDDEN, "Artwork frame no longer clips its corners")
+        if (width === height) check(rounded, "Square artwork pixels were not clipped to rounded corners: " + size + " " + width + "x" + height)
+        checked++
+    }
+    window.destroy()
+}
+print(checked)
+`
+		const run = spawnSync("xvfb-run", xvfb_args("gjs", "-c", script), {
+			encoding: "utf8",
+			timeout: 30000,
+			env: {
+				...process.env,
+				GDK_BACKEND: "x11",
+				GTK_A11Y: "none",
+				GSK_RENDERER: "cairo",
+			},
+		})
+		assert.equal(run.status, 0, run.stdout + run.stderr)
+		assert.doesNotMatch(
+			run.stderr,
+			/Gtk-(?:WARNING|CRITICAL)|Gjs-CRITICAL|Theme parser error/,
+		)
+		assert.equal(Number(run.stdout.trim()), layouts.length * dimensions.length)
+	},
+)
 
 test("media seeking debounces and holds the dragged position until it settles", async () => {
 	const m = await media_fixture()

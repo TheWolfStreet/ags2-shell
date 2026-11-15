@@ -330,6 +330,32 @@ test("HTTP requests above 512 share the same bounded subscriber", () => {
 	assert.deepEqual(zoomed(), { image: true })
 })
 
+test("absurd thumbnail dimensions are rejected before decoding", () => {
+	const initial = reads.length
+	const previous = console.error
+	console.error = () => {}
+	try {
+		for (const size of [
+			[8193, 1],
+			[1, 8193],
+			[1_000_000_000, 1],
+			[1, 1_000_000_000],
+			[6400, 6400],
+			[0, 1],
+			[1, 0],
+		]) {
+			dimensions = size
+			const path = `/mock/absurd-${size.join("x")}.png`
+			files.set(path, { size: 100 })
+			assert.equal(create_texture_accessor(path, 256, "contain")(), null)
+			assert.equal(reads.length, initial)
+		}
+	} finally {
+		dimensions = [8, 8]
+		console.error = previous
+	}
+})
+
 test("display textures decode at the requested size without the thumbnail cap or cache", () => {
 	files.set("/mock/display.png", { size: 100 })
 	image_dimensions = [2560, 1600]

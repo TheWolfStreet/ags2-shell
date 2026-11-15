@@ -306,7 +306,7 @@ window#quicksettings {
 				@extend %widget;
 				padding: var(--padding);
 
-				picture.cover-art {
+				image.cover-art {
 					box-shadow: 2px 2px 2px 0 var(--shadow-color);
 					border-radius: calc(var(--radius) * 0.8);
 					margin-right: var(--padding);
