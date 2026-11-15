@@ -718,7 +718,7 @@ dispose()
 				},
 			)
 			assert.equal(bundle.status, 0, bundle.stderr || bundle.stdout)
-			const run = spawnSync("xvfb-run", ["-a", output], {
+			const run = spawnSync("xvfb-run", ["-d", output], {
 				encoding: "utf8",
 				timeout: 30000,
 				env: { ...process.env, GTK_A11Y: "none", XDG_RUNTIME_DIR: stage },

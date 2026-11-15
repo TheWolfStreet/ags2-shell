@@ -558,7 +558,7 @@ window.destroy()
 				stderr: string
 				stdout: string
 			}>((resolve, reject) => {
-				const child = spawn("xvfb-run", ["-a", "gjs", "-c", script], {
+				const child = spawn("xvfb-run", ["-d", "gjs", "-c", script], {
 					detached: true,
 					env,
 					stdio: ["pipe", "pipe", "pipe"],

@@ -428,7 +428,7 @@ function default_launcher_icon() {
 const options = mk_options({
 	autotheme: false,
 	scale: range(100, 50, 200),
-	font: font("SFProDisplay Nerd Font 11"),
+	font: font("SF Pro Display 11"),
 	transition: {
 		duration: range(200, 0, 2000),
 	},

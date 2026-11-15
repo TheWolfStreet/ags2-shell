@@ -15,11 +15,18 @@ image {
 
 window {
 	background-color: var(--bg);
+	backdrop-filter: var(--backdrop-filter);
 	color: var(--fg);
+}
+
+window#desktop,
+window#wallpaper {
+	backdrop-filter: none;
 }
 
 window.popup-window {
 	background-color: transparent;
+	backdrop-filter: none;
 }
 
 separator {
@@ -38,6 +45,7 @@ tooltip {
 
 	label {
 		background-color: var(--bg);
+		backdrop-filter: var(--backdrop-filter);
 		border-radius: var(--radius);
 		border: var(--border-width) solid var(--popover-border-color);
 		color: var(--fg);
@@ -66,6 +74,7 @@ popover.menu {
 		margin: max(var(--spacing), 8px);
 		border: var(--border-width) solid var(--popover-border-color);
 		background-color: var(--bg);
+		backdrop-filter: var(--backdrop-filter);
 		color: var(--fg);
 		border-radius: calc(var(--popover-radius) / 2);
 		padding: calc(var(--padding) / 2);
@@ -124,6 +133,7 @@ popover.menu {
 }
 
 %floating {
+	backdrop-filter: var(--backdrop-filter);
 	box-shadow:
 		0 0 5px 0 var(--shadow-color),
 		var(--neu-widget-highlight),

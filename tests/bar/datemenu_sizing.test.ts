@@ -150,7 +150,7 @@ outer.remove(columns)
 if (columns.get_first_child() !== null) throw new Error("DateMenu children survived unparenting")
 window.destroy()
 `
-		const run = spawnSync("xvfb-run", ["-a", "gjs", "-c", script], {
+		const run = spawnSync("xvfb-run", ["-d", "gjs", "-c", script], {
 			encoding: "utf8",
 			timeout: 30000,
 			stdio: ["ignore", "pipe", "pipe"],

@@ -2,10 +2,12 @@
 
 window#bar {
 	background-color: transparent;
+	backdrop-filter: none;
 
 	box.panel {
 		transition: var(--transition);
 		background-color: var(--bg);
+		backdrop-filter: var(--backdrop-filter);
 		padding: calc(var(--padding) * 0.3);
 
 		> box {
@@ -23,6 +25,7 @@ window#bar {
 	}
 
 	popover contents {
+		backdrop-filter: var(--backdrop-filter);
 		box-shadow: 0 0 5px 0 var(--shadow-color);
 		margin: max(var(--spacing), 8px);
 		margin-top: calc(max(var(--spacing), 8px) + var(--padding) * 0.3);
@@ -125,6 +128,7 @@ window#bar {
 window#bar.transparent {
 	box.panel {
 		background-color: transparent;
+		backdrop-filter: none;
 	}
 
 	button:not(.active),

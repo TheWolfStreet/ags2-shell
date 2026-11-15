@@ -3,6 +3,7 @@
 window#powermenu,
 window#verification {
 	background-color: rgba(0, 0, 0, 0.4);
+	backdrop-filter: var(--backdrop-filter);
 }
 
 window#verification box.verification {

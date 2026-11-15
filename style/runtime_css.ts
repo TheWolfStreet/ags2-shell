@@ -245,6 +245,7 @@ function build_custom_properties(
 ): string {
 	return [
 		`--bg: ${p.bg};`,
+		`--backdrop-filter: ${options.theme.blur.peek() ? "blur(30px)" : "none"};`,
 		`--fg: ${p.fg};`,
 		`--primary-bg: ${p.primary_bg};`,
 		`--primary-fg: ${p.primary_fg};`,

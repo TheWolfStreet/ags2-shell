@@ -38,6 +38,7 @@ window#dock-bottom .dock-container {
 	--dock-image-radius: calc(var(--radius) * 0.6 * var(--dock-scale, 1));
 
 	background-color: var(--bg);
+	backdrop-filter: var(--backdrop-filter);
 	border-radius: var(--dock-radius);
 	border: var(--border-width) solid var(--surface-edge-color);
 	box-shadow:

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
 import test from "node:test"
+import { available } from "../helpers.ts"
 import { load_module } from "../load_module.ts"
 
 type settings = {
@@ -7,6 +9,7 @@ type settings = {
 	transparency?: number
 	neumorphic?: boolean
 	shadows?: boolean
+	blur?: boolean
 	scale?: number
 	font?: string
 }
@@ -43,6 +46,7 @@ async function render(path: string, settings: settings = {}) {
 			widget: { opacity: option(94) },
 			border: { width: option(1), opacity: option(86) },
 			shadows: option(settings.shadows ?? true),
+			blur: option(settings.blur ?? true),
 			neumorphic: option(settings.neumorphic ?? true),
 			padding: option(8),
 			spacing: option(6),
@@ -128,6 +132,132 @@ test("light scheme halves opacity and tints shadows with the foreground", async 
 	)
 	assert.match(output, /^--shadow-color: rgba\(0, 0, 0, 0.4\);$/m)
 })
+
+test("the blur toggle controls GTK background effect requests", async () => {
+	const enabled = css(await render("style/runtime_css.ts"))
+	const disabled = css(await render("style/runtime_css.ts", { blur: false }))
+	assert.match(enabled, /^--backdrop-filter: blur\(30px\);$/m)
+	assert.match(disabled, /^--backdrop-filter: none;$/m)
+	assert.equal(
+		enabled.replace(
+			"--backdrop-filter: blur(30px);",
+			"--backdrop-filter: none;",
+		),
+		disabled,
+	)
+})
+
+test(
+	"native GTK blurs shell surfaces without blurring transparent windows or margins",
+	{ skip: !available("gjs") || !available("xvfb-run") || !available("sass") },
+	async () => {
+		const compiled = spawnSync(
+			"sass",
+			["style/compile/main.scss", "--no-source-map"],
+			{
+				encoding: "utf8",
+				timeout: 10000,
+			},
+		)
+		assert.equal(compiled.status, 0, compiled.stderr)
+		const enabled = css(await render("style/runtime_css.ts"))
+		const disabled = css(await render("style/runtime_css.ts", { blur: false }))
+		const script = `
+imports.gi.versions.Gtk = "4.0"
+const { Gtk, Gdk, Gsk, GLib } = imports.gi
+Gtk.init()
+const display = Gdk.Display.get_default()
+const base = new Gtk.CssProvider()
+base.load_from_string(${JSON.stringify(compiled.stdout)})
+Gtk.StyleContext.add_provider_for_display(display, base, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+const runtime = new Gtk.CssProvider()
+Gtk.StyleContext.add_provider_for_display(display, runtime, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+const cases = [
+    ["settings-dialog", ["settings-dialog"], "", true, false],
+    ["desktop-launcher-creator", [], "", true, false],
+    ["desktop-open-with", [], "", true, false],
+    ["wifi-auth", [], "", true, false],
+    ["bluetooth-auth", [], "", true, false],
+    ["datemenu", ["popup-window"], "datemenu", true, true],
+    ["launcher", ["popup-window"], "launcher", true, true],
+    ["quicksettings", ["popup-window"], "quicksettings", true, true],
+    ["overview", ["popup-window"], "overview", true, true],
+    ["state-display", ["popup-window"], "state-display", true, true],
+    ["notifications", ["notifications"], "notification", true, true],
+    ["desktop-context-menu", [], "contents", true, true],
+    ["dock-bottom", [], "dock-container", true, true],
+    ["dock-left", [], "dock-container", true, true],
+    ["bar", [], "panel", true, true],
+    ["bar", ["transparent"], "panel", false, false],
+    ["powermenu", ["popup-window"], "powermenu", true, false],
+    ["verification", ["popup-window"], "verification", true, false],
+    ["desktop", [], "", false, false],
+    ["wallpaper", [], "", false, false],
+    ["empty-popup", ["popup-window"], "", false, false],
+    ["dock-hotzone-bottom", [], "dock-hotzone", false, false],
+    ["dock-hotzone-left", [], "dock-hotzone", false, false],
+]
+function settle() {
+    const loop = new GLib.MainLoop(null, false)
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => { loop.quit(); return GLib.SOURCE_REMOVE })
+    loop.run()
+}
+function paste_bounds(widget) {
+    const snapshot = new Gtk.Snapshot()
+    Gtk.WidgetPaintable.new(widget).snapshot(snapshot, widget.get_width(), widget.get_height())
+    const bounds = []
+    function visit(node) {
+        if (!node) return
+        if (node.get_node_type() === Gsk.RenderNodeType.PASTE_NODE) {
+            const rect = node.get_bounds()
+            bounds.push([rect.get_width(), rect.get_height()])
+        }
+        if (typeof node.get_n_children === "function") {
+            for (let i = 0; i < node.get_n_children(); i++) visit(node.get_child(i))
+        } else if (typeof node.get_child === "function") visit(node.get_child())
+    }
+    visit(snapshot.to_node())
+    return bounds
+}
+let checked = 0
+for (const [name, classes, panel, should_blur, bounded] of cases) {
+    const window = new Gtk.Window({ name, css_classes: classes, default_width: 1200, default_height: 900 })
+    const box = new Gtk.Box({ css_classes: panel ? [panel] : [], halign: Gtk.Align.CENTER, valign: Gtk.Align.CENTER })
+    box.append(new Gtk.Label({ label: "Blur region" }))
+    window.set_child(box)
+    window.present()
+    for (const blur of [true, false, true]) {
+        runtime.load_from_string((blur ? ${JSON.stringify(enabled)} : ${JSON.stringify(disabled)}) + "\\n* { transition: none; }")
+        settle()
+        const bounds = paste_bounds(window)
+        if ((bounds.length > 0) !== (blur && should_blur))
+            throw new Error(name + " " + classes + " blur=" + blur + ": " + JSON.stringify(bounds))
+        if (bounded && bounds.some(([width, height]) => width >= window.get_width() || height >= window.get_height()))
+            throw new Error(name + " blurred its transparent margins: " + JSON.stringify(bounds))
+        checked++
+    }
+    window.destroy()
+}
+print(checked)
+`
+		const run = spawnSync("xvfb-run", ["-d", "gjs", "-c", script], {
+			encoding: "utf8",
+			timeout: 30000,
+			env: {
+				...process.env,
+				GDK_BACKEND: "x11",
+				GTK_A11Y: "none",
+				GSK_RENDERER: "cairo",
+			},
+		})
+		assert.equal(run.status, 0, run.stdout + run.stderr)
+		assert.doesNotMatch(
+			run.stderr,
+			/Gtk-(?:WARNING|CRITICAL)|Gjs-CRITICAL|Theme parser error/,
+		)
+		assert.equal(Number(run.stdout.trim()), 69)
+	},
+)
 
 test("disabled effects become transparent and opaque backgrounds stay plain", async () => {
 	const output = css(

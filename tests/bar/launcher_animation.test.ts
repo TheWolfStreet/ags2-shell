@@ -132,15 +132,11 @@ ${implementation}
 }
 print(JSON.stringify(results))
 `
-		const run = spawnSync(
-			"xvfb-run",
-			["-n", String(1000 + (process.pid % 1000) * 20), "gjs", "-c", script],
-			{
-				encoding: "utf8",
-				timeout: 30000,
-				env: { ...process.env, GTK_A11Y: "none" },
-			},
-		)
+		const run = spawnSync("xvfb-run", ["-d", "gjs", "-c", script], {
+			encoding: "utf8",
+			timeout: 30000,
+			env: { ...process.env, GTK_A11Y: "none" },
+		})
 		assert.equal(run.status, 0, run.stderr)
 		assert.doesNotMatch(run.stderr, /Gtk-(?:WARNING|CRITICAL)|Gjs-CRITICAL/)
 		const results = JSON.parse(run.stdout.trim())
