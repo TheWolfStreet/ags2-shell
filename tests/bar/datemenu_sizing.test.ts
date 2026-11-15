@@ -9,6 +9,7 @@ import {
 	create_state,
 	nodes,
 	available,
+	xvfb_args,
 	run_cleanups,
 	gobject_registration,
 	capture_timer,
@@ -150,7 +151,7 @@ outer.remove(columns)
 if (columns.get_first_child() !== null) throw new Error("DateMenu children survived unparenting")
 window.destroy()
 `
-		const run = spawnSync("xvfb-run", ["-d", "gjs", "-c", script], {
+		const run = spawnSync("xvfb-run", xvfb_args("gjs", "-c", script), {
 			encoding: "utf8",
 			timeout: 30000,
 			stdio: ["ignore", "pipe", "pipe"],

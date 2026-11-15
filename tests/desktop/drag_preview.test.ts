@@ -8,7 +8,13 @@ import { fileURLToPath } from "node:url"
 import ts from "../typescript.ts"
 import { load_module } from "../load_module.ts"
 import * as result from "../../lib/result.ts"
-import { create_state, available, noop_timer, flush_ticks } from "../helpers.ts"
+import {
+	create_state,
+	available,
+	xvfb_args,
+	noop_timer,
+	flush_ticks,
+} from "../helpers.ts"
 
 const source = readFileSync(
 	new URL("../../widget/Desktop/DragAndDrop.tsx", import.meta.url),
@@ -718,7 +724,7 @@ dispose()
 				},
 			)
 			assert.equal(bundle.status, 0, bundle.stderr || bundle.stdout)
-			const run = spawnSync("xvfb-run", ["-d", output], {
+			const run = spawnSync("xvfb-run", xvfb_args(output), {
 				encoding: "utf8",
 				timeout: 30000,
 				env: { ...process.env, GTK_A11Y: "none", XDG_RUNTIME_DIR: stage },

@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { readdirSync, readFileSync } from "node:fs"
 import test from "node:test"
 import ts from "../typescript.ts"
+import { xvfb_args } from "../helpers.ts"
 
 const root = new URL("../../", import.meta.url)
 
@@ -101,6 +102,32 @@ function if_chain(node) {
 		return branches
 	}
 }
+
+test("GUI tests reserve a separate display without Xvfb auto-display probing", () => {
+	assert.deepEqual(xvfb_args("gjs", "-c", "test"), [
+		"-n",
+		String(1000 + process.pid),
+		"-a",
+		"gjs",
+		"-c",
+		"test",
+	])
+	const found = violations(files, (_source, node) => {
+		if (!ts.isCallExpression(node)) return null
+		if (!["spawn", "spawnSync"].includes(node.expression.getText())) return null
+		const [command, args] = node.arguments
+		if (!command || !ts.isStringLiteral(command) || command.text !== "xvfb-run")
+			return null
+		if (
+			args &&
+			ts.isCallExpression(args) &&
+			args.expression.getText() === "xvfb_args"
+		)
+			return null
+		return "xvfb-run must reserve a test-only display with xvfb_args"
+	})
+	assert.deepEqual(found, [])
+})
 
 test("single-statement bodies are bare unless their if chain needs braces", () => {
 	const found = violations(files, (_source, node) => {

@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { readFileSync } from "node:fs"
 import test from "node:test"
-import { available } from "../helpers.ts"
+import { available, xvfb_args } from "../helpers.ts"
 import ts from "../typescript.ts"
 
 const source = readFileSync(
@@ -132,7 +132,7 @@ ${implementation}
 }
 print(JSON.stringify(results))
 `
-		const run = spawnSync("xvfb-run", ["-d", "gjs", "-c", script], {
+		const run = spawnSync("xvfb-run", xvfb_args("gjs", "-c", script), {
 			encoding: "utf8",
 			timeout: 30000,
 			env: { ...process.env, GTK_A11Y: "none" },

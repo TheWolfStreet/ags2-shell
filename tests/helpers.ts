@@ -88,6 +88,34 @@ export function available(command: string) {
 	return spawnSync("which", [command], { stdio: "ignore" }).status === 0
 }
 
+export function xvfb_args(...command: string[]) {
+	return ["-n", String(1000 + process.pid), "-a", ...command]
+}
+
+export function compile_styles() {
+	const styles = readdirSync(new URL("../widget/", import.meta.url), {
+		recursive: true,
+		encoding: "utf8",
+	})
+		.filter((file) => file.endsWith(".scss"))
+		.sort()
+	const input = [
+		"@use 'style/base';",
+		...styles.map((file) => `@use 'widget/${file}' as *;`),
+	].join("\n")
+	const run = spawnSync(
+		"sass",
+		["--stdin", "--load-path=.", "--no-source-map"],
+		{
+			input,
+			encoding: "utf8",
+			timeout: 10000,
+		},
+	)
+	assert.equal(run.status, 0, run.stderr)
+	return run.stdout
+}
+
 export function wait(ms: number) {
 	return new Promise((resolve) => setTimeout(resolve, ms))
 }

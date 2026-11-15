@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import test from "node:test"
-import { available } from "../helpers.ts"
+import { available, xvfb_args, compile_styles } from "../helpers.ts"
 import { load_module } from "../load_module.ts"
 
 type settings = {
@@ -151,15 +151,7 @@ test(
 	"native GTK blurs shell surfaces without blurring transparent windows or margins",
 	{ skip: !available("gjs") || !available("xvfb-run") || !available("sass") },
 	async () => {
-		const compiled = spawnSync(
-			"sass",
-			["style/compile/main.scss", "--no-source-map"],
-			{
-				encoding: "utf8",
-				timeout: 10000,
-			},
-		)
-		assert.equal(compiled.status, 0, compiled.stderr)
+		const compiled = compile_styles()
 		const enabled = css(await render("style/runtime_css.ts"))
 		const disabled = css(await render("style/runtime_css.ts", { blur: false }))
 		const script = `
@@ -168,7 +160,7 @@ const { Gtk, Gdk, Gsk, GLib } = imports.gi
 Gtk.init()
 const display = Gdk.Display.get_default()
 const base = new Gtk.CssProvider()
-base.load_from_string(${JSON.stringify(compiled.stdout)})
+base.load_from_string(${JSON.stringify(compiled)})
 Gtk.StyleContext.add_provider_for_display(display, base, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 const runtime = new Gtk.CssProvider()
 Gtk.StyleContext.add_provider_for_display(display, runtime, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
@@ -240,7 +232,7 @@ for (const [name, classes, panel, should_blur, bounded] of cases) {
 }
 print(checked)
 `
-		const run = spawnSync("xvfb-run", ["-d", "gjs", "-c", script], {
+		const run = spawnSync("xvfb-run", xvfb_args("gjs", "-c", script), {
 			encoding: "utf8",
 			timeout: 30000,
 			env: {

@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { execFileSync, spawn } from "node:child_process"
 import { readFileSync } from "node:fs"
 import test from "node:test"
-import { available } from "../helpers.ts"
+import { available, xvfb_args } from "../helpers.ts"
 import ts from "../typescript.ts"
 
 function compiled_functions(path, names) {
@@ -558,7 +558,7 @@ window.destroy()
 				stderr: string
 				stdout: string
 			}>((resolve, reject) => {
-				const child = spawn("xvfb-run", ["-d", "gjs", "-c", script], {
+				const child = spawn("xvfb-run", xvfb_args("gjs", "-c", script), {
 					detached: true,
 					env,
 					stdio: ["pipe", "pipe", "pipe"],
