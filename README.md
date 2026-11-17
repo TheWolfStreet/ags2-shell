@@ -5,49 +5,44 @@
 [![AGS](https://img.shields.io/badge/AGS-v3%2FAstal-green)](https://github.com/Aylur/ags)
 [![License: CC BY-NC 4.0](https://img.shields.io/badge/License-CC_BY--NC_4.0-lightgrey.svg)](LICENSE)
 
-A GTK4 desktop shell for Hyprland, built with AGS v3 and Astal. It provides a bar, launcher, overview, dock, desktop, notifications, quick settings, capture tools, and wallpaper-aware theming through Nix and native AGS bundles.
+A GTK4 desktop shell for Hyprland, built with AGS v3 and Astal.
 
 ![Demonstration](assets/thumbnail.png)
 
 ## Features
 
-- Application launcher, favorites, taskbar, workspace overview, and a left or bottom dock with static and autohide modes
-- Scrollable per-monitor desktop icons with cross-monitor drag-and-drop, clipboard, rename, launcher creation, trash, and file operations
-- Notification daemon and StatusNotifier system tray
-- Network, Bluetooth, audio, battery, brightness, display mirroring, and power-profile controls
-- MPRIS media controls, volume and brightness OSDs, and color picker
-- Focused-monitor and area screenshots and recordings
-- Per-monitor wallpaper surfaces with optional wallpaper-generated colors
-- Configurable layout, scale, typography, colors, spacing, and widget behavior
+- Launcher, favorites, taskbar, workspace overview, and dock
+- Per-monitor desktop icons, drag-and-drop, file operations, and trash
+- Notifications, system tray, media controls, and color picker
+- Network, Bluetooth, audio, battery, brightness, display mirroring, and power profiles
+- Screenshots, recordings, and per-monitor wallpapers
+- Configurable layout, scale, fonts, colors, and wallpaper-generated themes
 
 ## Requirements
 
-### Core
-
 - AGS v3, Astal, GTK4, and GTK4 Layer Shell
-- A running Hyprland 0.56 or newer session configured through `hyprland.lua`, with working IPC and a correctly exported graphical-session environment; the shell sends Lua `eval` and `dispatch` requests, which Hyprland rejects under the legacy `hyprland.conf` format
+- Hyprland 0.56+ using `hyprland.lua`, not legacy `hyprland.conf`
 - A user D-Bus session and writable dconf/GSettings state
-- No competing notification daemon; ags2-shell needs to own `org.freedesktop.Notifications` and warns when another process owns it
+- No competing notification daemon
 
-The Nix package is built for `x86_64-linux` and `aarch64-linux` and supplies its core libraries and runtime commands, including an AstalHyprland patched to survive a closed Hyprland event socket. Native installations provide those dependencies through the host distribution, whose AstalHyprland lacks that fix; see [The Shell Freezes When Hyprland's Event Socket Closes](#the-shell-freezes-when-hyprlands-event-socket-closes). Keep the AGS CLI installed for window toggles and request commands; `hyprctl` is supplied by Hyprland.
+The Nix package supports `x86_64-linux` and `aarch64-linux` and includes runtime dependencies. Keep the AGS CLI installed for window toggles and requests.
 
 ### Feature Services
 
-| Feature                    | Host requirement                                                                                                                                                                                                                                                |
-| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Network controls           | NetworkManager                                                                                                                                                                                                                                                  |
-| Audio controls and OSD     | PipeWire with WirePlumber                                                                                                                                                                                                                                       |
-| Bluetooth                  | BlueZ service and supported hardware                                                                                                                                                                                                                            |
-| Battery status             | UPower                                                                                                                                                                                                                                                          |
-| Power profiles             | power-profiles-daemon, or supported ASUS services                                                                                                                                                                                                               |
-| Default power-menu actions | systemd's `systemctl` and `shutdown`; logout uses `hyprctl`                                                                                                                                                                                                     |
-| Internal brightness        | An accessible backlight device and permission to use `brightnessctl`                                                                                                                                                                                            |
-| External brightness        | DDC/CI support and permission to use `ddcutil`                                                                                                                                                                                                                  |
-| Media controls             | Players exposing MPRIS on the user bus                                                                                                                                                                                                                          |
-| ASUS controls              | `asusctl`; optionally `supergfxctl` and `rog-control-center`                                                                                                                                                                                                    |
-| GNOME settings shortcuts   | `gnome-control-center`; its Bluetooth panel may also require an `org.gnome.SettingsDaemon.Rfkill` provider such as `gsd-rfkill`                                                                                                                                 |
-| tmux accent sync           | `tmux`; detected automatically and otherwise ignored. Sets `@main_accent` and `@main_accent_fg`; reference them from your tmux config, e.g. `mode-style "bg=#{@main_accent},fg=#{@main_accent_fg}"`. The service must see the same `TMUX_TMPDIR` as your shells |
-| Wine and Proton tray icons | An XEmbed to StatusNotifierItem bridge such as `xembedsniproxy` from KDE's `plasma-workspace`                                                                                                                                                                   |
+| Feature            | Requirement                                                                                             |
+| ------------------ | ------------------------------------------------------------------------------------------------------- |
+| Network            | NetworkManager                                                                                          |
+| Audio              | PipeWire and WirePlumber                                                                                |
+| Bluetooth          | BlueZ and a supported adapter                                                                           |
+| Battery            | UPower                                                                                                  |
+| Power profiles     | power-profiles-daemon or supported ASUS services                                                        |
+| Power menu         | systemd; Hyprland for logout                                                                            |
+| Brightness         | `brightnessctl` for backlights; `ddcutil` and DDC/CI for external monitors                              |
+| Media              | An MPRIS-capable player                                                                                 |
+| ASUS controls      | `asusctl`; optionally `supergfxctl` and `rog-control-center`                                            |
+| Settings shortcuts | `gnome-control-center`; `gsd-rfkill` for its Bluetooth panel                                            |
+| tmux accent        | `tmux` and [accent configuration](#tmux-accent-does-not-sync)                                           |
+| Wine/Proton tray   | `xembedsniproxy` from `plasma-workspace`; see [setup](#wine-or-proton-tray-icons-open-as-small-windows) |
 
 Unavailable optional services disable only their corresponding controls.
 
@@ -55,7 +50,7 @@ Unavailable optional services disable only their corresponding controls.
 
 ### 1. Add The Flake Inputs
 
-Using the same `nixpkgs` and `ags` inputs keeps the shell and AGS control client aligned.
+Share inputs so the shell and AGS CLI use compatible versions:
 
 ```nix
 {
@@ -114,7 +109,7 @@ in {
 }
 ```
 
-Install the GTK portal backend in the NixOS configuration, next to the Hyprland portal that `programs.hyprland.enable` already provides. It passes the shell's dark or light preference to sandboxed and Flatpak applications; ags2-shell runs without it.
+Enable Hyprland and the GTK portal backend in NixOS for file dialogs and application color-scheme support:
 
 ```nix
 {pkgs, ...}: {
@@ -123,9 +118,9 @@ Install the GTK portal backend in the NixOS configuration, next to the Hyprland 
 }
 ```
 
-When Home Manager also configures Hyprland, set `wayland.windowManager.hyprland.portalPackage = null`. Otherwise Home Manager enables a second, user-level portal setup that points `xdg-desktop-portal` at the Home Manager profile and hides the portals installed by NixOS.
+When Home Manager also configures Hyprland, set `wayland.windowManager.hyprland.portalPackage = null` to avoid conflicting portal configurations.
 
-Apply the configuration with your normal NixOS or Home Manager switch, then verify the service:
+Rebuild, then check the service:
 
 ```bash
 systemctl --user status ags.service
@@ -134,7 +129,7 @@ journalctl --user -u ags.service -b
 
 ### 3. Add Hyprland Bindings
 
-The AGS CLI flags belong to the `toggle` and `request` subcommands. The following bindings use the shell's `ags2-shell` instance name:
+Example Home Manager bindings and blur settings:
 
 ```nix
 wayland.windowManager.hyprland = {
@@ -168,11 +163,11 @@ wayland.windowManager.hyprland = {
 };
 ```
 
-`record` and `screenshot` target the focused monitor. Their `-area` variants prompt for a region. Repeating either recording request stops the active recording. Screenshots are saved as PNG files and copied to the clipboard; recordings are saved as MKV files. The example opens Quick Settings with `SUPER SHIFT R`.
+## Controls
 
-### Control API
-
-Use `ags toggle --instance ags2-shell <window>` for the windows created at startup:
+```bash
+ags toggle --instance ags2-shell <window>
+```
 
 | Window            | Purpose                                      |
 | ----------------- | -------------------------------------------- |
@@ -184,7 +179,9 @@ Use `ags toggle --instance ags2-shell <window>` for the windows created at start
 | `powermenu`       | Session and power actions                    |
 | `settings-dialog` | Shell settings                               |
 
-Use `ags request --instance ags2-shell <request>` for actions:
+```bash
+ags request --instance ags2-shell <request>
+```
 
 | Request                   | Behavior                                                         |
 | ------------------------- | ---------------------------------------------------------------- |
@@ -196,36 +193,137 @@ Use `ags request --instance ags2-shell <request>` for actions:
 | `screenshot-area`         | Select and capture an area                                       |
 | `quit`                    | Save settings, stop recording, and exit                          |
 
+Repeat a recording request to stop it. Screenshots are saved as PNG and copied to the clipboard; recordings are saved as MKV.
+
 ## Other Linux Distributions
 
-On other distributions, ags2-shell installs as two AGS-bundled GJS launchers and a compiled stylesheet. It uses GTK4, GTK4 Layer Shell, GVfs metadata support, libportal, host runtime commands, and the IO, Astal4, Apps, Battery, Bluetooth, Hyprland, MPRIS, Network, Notifd, PowerProfiles, Tray, and WirePlumber Astal libraries. GVfs is required to mark generated desktop launchers as trusted.
+Native installations need AGS v3, Sass, GTK4 Layer Shell, GVfs, libportal-gtk4, and Astal's IO, Astal4, Apps, Battery, Bluetooth, Hyprland, MPRIS, Network, Notifd, PowerProfiles, Tray, and WirePlumber libraries. See the [AGS](https://aylur.github.io/ags/guide/install.html) and [Astal](https://aylur.github.io/astal/guide/installation) installation guides.
 
-Install AGS v3 and those Astal libraries using the [AGS installation guide](https://aylur.github.io/ags/guide/install.html) and [Astal installation guide](https://aylur.github.io/astal/guide/installation) for your distribution.
+### Arch Linux Setup
 
-### Arch Linux Example
+#### 1. Install Packages
 
-Install AGS and the Astal libraries from the AUR:
-
-```bash
-yay -S aylurs-gtk-shell-git libastal-meta
-```
-
-Install the build tool, shell runtime commands, and portal backends:
+Install the build tools, runtime commands, services, and fallback fonts:
 
 ```bash
-sudo pacman -S --needed \
-  dart-sass bluez-utils brightnessctl curl dconf ddcutil gjs glib2 \
-  gsettings-desktop-schemas gtk4 gtk4-layer-shell gvfs hyprland \
-  gnome-control-center grim hyprpicker libheif libportal libportal-gtk4 libwebp pavucontrol \
-  procps-ng slurp swappy wf-recorder wl-clipboard xdg-utils \
-  xdg-desktop-portal-hyprland xdg-desktop-portal-gtk
+sudo pacman -Syu --needed \
+  base-devel git dart-sass bluez bluez-utils brightnessctl curl dconf ddcutil \
+  gjs glib2 gsettings-desktop-schemas gtk4 gtk4-layer-shell gvfs \
+  hyprland hyprpolkitagent polkit gnome-control-center gnome-settings-daemon \
+  grim hyprpicker libheif libportal libportal-gtk4 libwebp-utils pavucontrol \
+  networkmanager pipewire pipewire-audio pipewire-pulse wireplumber \
+  upower power-profiles-daemon procps-ng slurp swappy tmux \
+  wf-recorder wl-clipboard xdg-utils xdg-desktop-portal \
+  xdg-desktop-portal-hyprland xdg-desktop-portal-gtk \
+  noto-fonts ttf-nerd-fonts-symbols adwaita-icon-theme
 ```
 
-Install the host services from the Feature Services table as needed. For example, network, audio, Bluetooth, battery, and power-profile controls use NetworkManager, PipeWire/WirePlumber, BlueZ, UPower, and power-profiles-daemon respectively.
+`pipewire-pulse` replaces PulseAudio; resolve audio-stack conflicts before continuing. Do not run WirePlumber alongside another PipeWire session manager, or power-profiles-daemon alongside a conflicting power manager such as TLP.
+
+Install a file manager and image/video viewers for file and capture actions. For example:
+
+```bash
+sudo pacman -S --needed nautilus loupe mpv
+xdg-mime default org.gnome.Nautilus.desktop inode/directory
+xdg-mime default org.gnome.Loupe.desktop image/png image/jpeg image/webp
+xdg-mime default mpv.desktop video/x-matroska
+```
+
+#### 2. Install The Shell And Control Client
+
+**Temporary dependency fix:** `appmenu-glib-translator-git` currently generates incorrect header paths, blocking Astal's tray build. Apply the included patch until upstream fixes it; dependency updates may require reapplying it.
+
+```bash
+git clone https://github.com/TheWolfStreet/ags2-shell
+git clone https://aur.archlinux.org/appmenu-glib-translator-git.git
+cd appmenu-glib-translator-git
+cp ../ags2-shell/patches/appmenu-glib-translator-headers.patch .
+cat >> PKGBUILD <<'EOF'
+
+source+=('appmenu-glib-translator-headers.patch')
+prepare() {
+  patch -d "$srcdir/vala-panel-appmenu" -p1 < "$srcdir/appmenu-glib-translator-headers.patch"
+}
+EOF
+makepkg -g >> PKGBUILD
+makepkg -sif
+cd ..
+```
+
+If you do not have an AUR helper, build `yay` as your normal user:
+
+```bash
+git clone https://aur.archlinux.org/yay.git
+cd yay
+makepkg -si
+cd ..
+```
+
+```bash
+yay -S --needed aylurs-gtk-shell-git \
+  libastal-apps-git libastal-battery-git libastal-bluetooth-git \
+  libastal-hyprland-git libastal-mpris-git libastal-network-git \
+  libastal-notifd-git libastal-powerprofiles-git libastal-tray-git \
+  libastal-wireplumber-git
+cd ags2-shell
+./scripts/install-native.sh
+```
+
+Add `export PATH="$HOME/.local/bin:$PATH"` to your login profile so Hyprland can find the installed shell.
+
+#### 3. Start Services And Configure The Session
+
+Migrate any existing network manager to NetworkManager before enabling it:
+
+```bash
+sudo systemctl enable --now NetworkManager.service bluetooth.service
+sudo systemctl start upower.service power-profiles-daemon.service polkit-agent-helper.socket
+systemctl --user enable --now pipewire.socket pipewire-pulse.socket wireplumber.service
+```
+
+UPower and power-profiles-daemon activate on demand. The polkit helper socket needs starting after first installation without a reboot.
+
+Add these commands to the `hyprland.start` hook in `~/.config/hypr/hyprland.lua`:
+
+```lua
+hl.on("hyprland.start", function()
+  hl.exec_cmd("dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_ID HYPRLAND_INSTANCE_SIGNATURE PATH && systemctl --user start hyprpolkitagent.service")
+  hl.exec_cmd("/usr/lib/gsd-rfkill")
+  hl.exec_cmd("ags2-shell")
+end)
+```
+
+Run only one polkit agent. Remove autostarts for other notification daemons and wallpaper setters; the shell supplies both.
+
+Keep `XDG_CURRENT_DESKTOP=Hyprland`. Create or merge `~/.config/xdg-desktop-portal/hyprland-portals.conf`:
+
+```ini
+[preferred]
+default=hyprland;gtk
+org.freedesktop.impl.portal.FileChooser=gtk
+org.freedesktop.impl.portal.Settings=gtk
+```
+
+Log out and back in to apply the session environment. Add Lua bindings using the [control commands](#controls), for example:
+
+```lua
+hl.bind("SUPER + R", hl.dsp.exec_cmd("ags toggle --instance ags2-shell launcher"))
+```
+
+#### 4. Enable Hardware-Specific Features
+
+On a normal Arch desktop session, brightness controls need no extra groups or sudoers rules. Reboot after installing the packages, then log into Hyprland locally so device permissions apply.
+
+- **Internal brightness:** `brightnessctl --class=backlight info` must find your panel, and brightness changes must work without `sudo`. Arch uses logind permissions from an active local login session.
+- **External brightness:** enable DDC/CI in the monitor's menu. The ddcutil package loads `i2c-dev` at boot and grants the active local user device access through its udev `uaccess` rule. Without rebooting, run `sudo modprobe i2c-dev`. Check `ddcutil detect` and `ddcutil getvcp 10` without `sudo`; see [permissions](https://www.ddcutil.com/i2c_permissions/) if access fails.
+- **ASUS:** follow the [ASUS Linux Arch guide](https://asus-linux.org/guides/arch-guide/) for `asusctl`, `asusd`, and `rog-control-center`. GPU-mode detection also needs `supergfxctl` and `supergfxd.service`.
+- **Wine/Proton tray:** install `plasma-workspace` and follow [tray setup](#wine-or-proton-tray-icons-open-as-small-windows).
+
+Check services with `nmcli general status`, `wpctl status`, `upower -e`, and `powerprofilesctl list`. With a Bluetooth adapter, `timeout 5 bluetoothctl show` should report its controller. Hardware-specific controls require supported devices. `ags list` should show `ags2-shell`.
 
 ### Build And Install
 
-The native installer compiles the stylesheet, bundles the main and wallpaper entry points, and installs them under `~/.local` by default. It requires `ags`, `sass`, `install`, `sed`, `realpath`, `mktemp`, `grep`, `find`, `sort`, and `cmp`; runtime libraries and commands must be installed separately as described above. The compiled stylesheet is generated at build time, not kept in Git.
+For other distributions, install the native dependencies above, then:
 
 ```bash
 git clone https://github.com/TheWolfStreet/ags2-shell
@@ -233,9 +331,7 @@ cd ags2-shell
 ./scripts/install-native.sh
 ```
 
-Set `PREFIX`, `BINDIR`, `LIBEXECDIR`, or `DATADIR` to override individual installation locations.
-
-Ensure the selected `bin` directory is in `PATH`, then add the shell to Hyprland autostart:
+The default prefix is `~/.local`; override it with `PREFIX`. Add its `bin` directory to your login `PATH`, then autostart the shell:
 
 ```lua
 hl.on("hyprland.start", function()
@@ -243,59 +339,44 @@ hl.on("hyprland.start", function()
 end)
 ```
 
-The control commands and Hyprland bindings documented above work unchanged because the native AGS installation provides the `ags` CLI.
-
 ## Appearance And Wallpapers
 
-The shell defaults to unmodified SF Pro Display and is styled independently through its generated CSS. Install that font with a Symbols Nerd Font fallback for icon glyphs, or select another font in **Settings > Appearance**. Host GTK, icon, and cursor themes remain under the desktop configuration's control. Flatpak applications also need to discover the configured font inside their sandbox; sharing GTK settings alone is insufficient. On NixOS with Home Manager profile fonts, sharing the user Fontconfig configuration (`xdg-config/fontconfig:ro`) alongside `/nix/store:ro` allows Fontconfig to find those fonts.
+Choose fonts, scale, colors, and light/dark mode in **Settings > Appearance**. Install unmodified SF Pro Display with separate Nerd Symbols fallback for the default look, or choose another installed font such as **Noto Sans 11**. Other applications' GTK, icon, and cursor themes remain under your desktop configuration's control.
 
-Changing the shell's light or dark scheme updates `org.gnome.desktop.interface color-scheme`, selects an installed matching icon-theme variant when one exists, and optionally synchronizes the accent color to tmux. Wallpaper color generation is available under **Settings > Appearance > Generate from Wallpaper**.
+Choose a wallpaper in Settings and enable **Generate from Wallpaper** to match the shell's colors to it. PNG, JPEG, WebP, and HEIC are supported. No separate wallpaper daemon is needed.
 
-The selected wallpaper is validated before atomically replacing `~/.config/background` and drawn by a supervised, separately bundled process with one surface per monitor. HEIC and WebP sources are converted to PNG with `heif-dec` and `dwebp`; other supported formats are copied directly. Wallpaper validation accepts files up to 64 MiB, 8192 pixels per side, and 40 million pixels using the installed GdkPixbuf loaders.
+Light/dark mode is shared with portal-aware applications. Accent sync to tmux is optional.
 
 ## Configuration And State
 
-Use the Settings window to change shell options. Changes are saved automatically.
+Settings are saved automatically. Cache files live under `$XDG_CACHE_HOME/ags2-shell`, defaulting to `~/.cache/ags2-shell`:
 
-| State                | Location                                             |
-| -------------------- | ---------------------------------------------------- |
-| Shell options        | `$XDG_CACHE_HOME/ags2-shell/options.json`            |
-| Desktop icon layout  | `$XDG_CACHE_HOME/ags2-shell/desktop-layout.json`     |
-| Color-picker history | `$XDG_CACHE_HOME/ags2-shell/colors.json`             |
-| Artwork cache        | `$XDG_CACHE_HOME/ags2-shell/artwork/`                |
-| Wallpaper preview    | `$XDG_CACHE_HOME/ags2-shell/wallpaper-preview-*.png` |
-| Wallpaper            | `~/.config/background`                               |
-| Screenshots          | `~/Pictures/Screenshots/`                            |
-| Recordings           | `~/Videos/Screencasting/`                            |
+| State                | File                  |
+| -------------------- | --------------------- |
+| Settings             | `options.json`        |
+| Desktop icon layout  | `desktop-layout.json` |
+| Color-picker history | `colors.json`         |
 
-There is currently no declarative Nix option interface for shell settings. Removing `options.json` restores defaults on the next start.
+Stop the shell before deleting `options.json` to restore defaults on the next start. Wallpaper is stored at `~/.config/background`, screenshots in `~/Pictures/Screenshots/`, and recordings in `~/Videos/Screencasting/`.
 
 ## Development
 
-Run the development shell from a checkout to get AGS, Sass, language tooling, and file watchers:
+From a checkout, stop any running shell instance before starting development. For the NixOS service:
 
 ```bash
-git clone https://github.com/TheWolfStreet/ags2-shell
-cd ags2-shell
 systemctl --user stop ags.service
 nix develop -c ./dev.sh
 systemctl --user start ags.service
 ```
 
-Stop the packaged service only when it is enabled; a packaged and development instance cannot own the same `ags2-shell` name simultaneously. The development watcher requires `inotifywait`, `busctl`, `ps`, `pkill`, and `setsid`; it refuses to replace an existing instance and only requests quit from its own process group. `./dev.sh --build-once` always compiles styles without starting the shell. Build and validate the package with:
+`./dev.sh --build-once` builds without launching. Verify the package, formatting, shell lint, typecheck, and tests with:
 
 ```bash
 nix build
 nix flake check
 ```
 
-While adding new, untracked source files, use `nix build path:. --no-link` and `nix flake check path:.` to include them without staging. The normal Git-backed flake includes only tracked files; add new source files to Git before using it for releases.
-
-Tests live in `tests/`, grouped by subsystem. `npm test` runs its `*.test.ts` suites; the native GJS smoke check and TypeScript contract test also live there. The flake check verifies formatting and shell lint, builds the package, runs Node tests and an isolated native GJS smoke check, and separately generates GIR declarations from pinned inputs for a strict typecheck. It does not depend on host `@girs/` or `node_modules/` artifacts.
-
-In `nix develop`, run `npm run types` once, then `npm run typecheck` and `npm test`. Do not use `npm install`; AGS owns the local links.
-
-The development shell provides `vtsls`, Prettier, Alejandra, shfmt, and ShellCheck. Run `npm run format` to format maintained source, `npm run format:check` to verify it, and `npm run lint:shell` to check shell scripts. Generated declarations, compiled CSS, and dependencies are excluded. Typechecking rejects unused locals and parameters; prefix required but ignored callback slots with `_` rather than changing their positional meaning.
+Use `path:.` in those flake commands to include untracked files. Inside `nix develop`, run `npm run types` before `npm run typecheck` or `npm test`; AGS manages dependencies, so do not run `npm install`. Format changes with `npm run format`.
 
 ## Troubleshooting
 
@@ -307,27 +388,15 @@ journalctl --user -u ags.service -b
 ags list
 ```
 
-Confirm that the service inherited `WAYLAND_DISPLAY`, `HYPRLAND_INSTANCE_SIGNATURE`, and the graphical-session environment. For Flatpak app discovery, its `XDG_DATA_DIRS` must include the applicable user and system Flatpak `exports/share` directories. The application catalog reloads Astal's cached app list on `Gio.AppInfoMonitor` changes before updating the launcher and favorites.
+Check `WAYLAND_DISPLAY`, `HYPRLAND_INSTANCE_SIGNATURE`, and the session `PATH`. For Flatpak app discovery, include its user and system `exports/share` directories in `XDG_DATA_DIRS`. For direct autostart, run `ags2-shell` in a terminal to see errors.
 
 ### The Shell Freezes When Hyprland's Event Socket Closes
 
-Upstream AstalHyprland keeps reading a closed event socket in a tight loop instead of reconnecting, which pins a CPU core and freezes the shell. The Nix package applies [`astal-hyprland-reconnect.patch`](patches/astal-hyprland-reconnect.patch), which reconnects and resyncs monitors, workspaces, and clients.
-
-Native installations get the fix by rebuilding Astal's `lib/hyprland` with that patch, using the build dependencies from the [Astal installation guide](https://aylur.github.io/astal/guide/installation). Installing to `/usr` overwrites the distribution's AstalHyprland until its next package update, so reapply the patch after updates, or add it to the package build instead (on Arch, the `libastal-hyprland-git` PKGBUILD). If your distribution installs AstalHyprland outside `/usr/lib`, for example in `/usr/lib64`, pass the matching `--libdir` to `meson setup`.
-
-```bash
-git clone https://github.com/Aylur/astal
-cd astal/lib/hyprland
-patch -p1 < /path/to/ags2-shell/patches/astal-hyprland-reconnect.patch
-meson setup build --prefix /usr
-sudo meson install -C build
-```
-
-Without the patch, a frozen shell cannot answer `ags request --instance ags2-shell quit`; kill the `ags2-shell` processes and start `ags2-shell` again.
+AstalHyprland can spin on a closed event socket and freeze the shell. The Nix package includes the [reconnect fix](patches/astal-hyprland-reconnect.patch); native users can add it to their AstalHyprland package build. A frozen shell may not answer `quit`; stop its processes and restart it.
 
 ### Flatpak Applications Ignore The Color Scheme
 
-Confirm that both the compositor portal backend and `xdg-desktop-portal-gtk` are installed, then restart the portal after switching configuration:
+Install the Hyprland and GTK portal backends, then restart them:
 
 ```bash
 systemctl --user restart xdg-desktop-portal.service
@@ -338,15 +407,15 @@ Reopen affected applications after the restart.
 
 ### Notifications Are Unavailable
 
-Only one process can own `org.freedesktop.Notifications`. Disable another notification daemon before starting ags2-shell.
+Disable any other notification daemon before starting ags2-shell.
 
 ### Brightness Controls Are Missing
 
-Verify that `brightnessctl` can access internal backlight devices and that `ddcutil detect` can access external DDC/CI displays. Device permissions must be configured by the host system.
+Check `brightnessctl --class=backlight info` and `ddcutil detect` without `sudo`. See [hardware setup](#4-enable-hardware-specific-features) for permissions.
 
 ### Wine Or Proton Tray Icons Open As Small Windows
 
-Wine draws tray icons with the X11 XEmbed protocol, while the shell's tray speaks StatusNotifierItem. Without a bridge, Wine falls back to a small standalone window. Run `xembedsniproxy` as a user service so Wine docks its icons into the tray, and hide the bridge's own helper window, which otherwise shows up as a small dark square that closes the bridge when you close it:
+Run `xembedsniproxy` from `plasma-workspace` and hide its helper window. Home Manager example:
 
 ```nix
 systemd.user.services.xembedsniproxy = {
@@ -377,13 +446,17 @@ wayland.windowManager.hyprland.settings.window_rule = [
 ];
 ```
 
-If the bridge restarts while a Wine application is running, Wine may keep an empty fallback window until the application restarts.
-
-Before forwarding a click, the shell moves the bridge window under the clicked icon, so Wine opens its tray menu there, one popup gap from the bar. Wine closes that menu when the pointer leaves it, and the menu's own drop shadow may render as a black frame; both come from Wine, not the shell.
+Restart affected Wine applications if empty tray windows remain after restarting the bridge.
 
 ### tmux Accent Does Not Sync
 
-With `programs.tmux.secureSocket` (Home Manager's default), tmux keeps its socket under `$XDG_RUNTIME_DIR` and only interactive shells receive `TMUX_TMPDIR`. Export it to the systemd user environment as well so the shell service reaches the same server:
+Reference the shell's accent options in `~/.tmux.conf`:
+
+```tmux
+set -g mode-style "bg=#{@main_accent},fg=#{@main_accent_fg}"
+```
+
+The shell and tmux must share `TMUX_TMPDIR`. With Home Manager's secure socket default, export it to the user service:
 
 ```nix
 systemd.user.sessionVariables.TMUX_TMPDIR = "\${XDG_RUNTIME_DIR}";

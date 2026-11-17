@@ -1,0 +1,11 @@
+diff --git a/subprojects/appmenu-glib-translator/meson.build b/subprojects/appmenu-glib-translator/meson.build
+--- a/subprojects/appmenu-glib-translator/meson.build
++++ b/subprojects/appmenu-glib-translator/meson.build
+@@ -64,6 +64,6 @@ translator_gir = gnome.generate_gir(translator_lib,
+                     sources: translator_public,
+                     includes: ['GObject-2.0', 'Gio-2.0'],
+-                    header: translator_public,
++                    header: ['importer.h', 'exporter.h'],
+                     namespace: 'AppmenuGLibTranslator',
+                     identifier_prefix: 'DBusMenu',
+                     symbol_prefix: 'dbus_menu',
