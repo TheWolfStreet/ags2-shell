@@ -23,7 +23,8 @@ import { attempt, log_error } from "$lib/result"
 import { create_display_texture, hidden_drag_icon } from "$lib/textures"
 import { is_dialog_dismissed, type maybe_accessor } from "$lib/ui"
 
-import options, { Opt, scaled } from "$shell/options"
+import { Opt } from "$lib/options"
+import options, { scaled } from "$shell/options"
 
 const { START, CENTER, END } = Gtk.Align
 const { VERTICAL } = Gtk.Orientation

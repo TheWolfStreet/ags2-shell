@@ -13,7 +13,8 @@ import {
 	raise_client,
 } from "$lib/windowing"
 
-import options, { collect_options, scaled } from "$shell/options"
+import { collect_options } from "$lib/options"
+import options, { scaled } from "$shell/options"
 
 export namespace Settings {
 	const { SLIDE_LEFT_RIGHT } = Gtk.StackTransitionType

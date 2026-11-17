@@ -19,8 +19,15 @@ async function load_options(
 	on_write?: () => unknown,
 	{ move_fails = false, ensure_fails = false } = {},
 ) {
-	let file = typeof initial === "string" ? initial : JSON.stringify(initial)
+	const files = new Map([
+		[
+			"/cache/options.json",
+			typeof initial === "string" ? initial : JSON.stringify(initial),
+		],
+	])
 	const writes: any[] = []
+	const write_paths: string[] = []
+	const saves: { readonly pending: boolean; fire: () => void }[] = []
 	const moves: string[][] = []
 	const context = createContext({ console })
 
@@ -56,10 +63,11 @@ async function load_options(
 	const modules = {
 		ags: { Accessor, createState },
 		"ags/file": {
-			readFile: () => file,
-			writeFileAsync: async (_path, content) => {
+			readFile: (path: string) => files.get(path) ?? "",
+			writeFileAsync: async (path: string, content) => {
 				await on_write?.()
-				file = content
+				files.set(path, content)
+				write_paths.push(path)
 				writes.push(JSON.parse(content))
 			},
 		},
@@ -71,7 +79,8 @@ async function load_options(
 						move(target: { path: string }) {
 							if (move_fails) throw new Error("move failed")
 							moves.push([path, target.path])
-							file = ""
+							files.set(target.path, files.get(path) ?? "")
+							files.delete(path)
 							return true
 						},
 					}),
@@ -100,9 +109,10 @@ async function load_options(
 			},
 		},
 		"$lib/time": {
-			debounce: () => {
+			debounce: (delay: number, callback: () => void) => {
+				assert.equal(delay, 3000)
 				let pending = false
-				return {
+				const save = {
 					get pending() {
 						return pending
 					},
@@ -112,17 +122,40 @@ async function load_options(
 					cancel() {
 						pending = false
 					},
+					fire() {
+						if (!pending) return
+						pending = false
+						callback()
+					},
 				}
+				saves.push(save)
+				return save
 			},
 		},
 	}
 
-	const namespace = await load_module("shell/options.ts", modules, context)
+	const store = await load_module("lib/store.ts", modules, context)
+	const library = await load_module(
+		"lib/options.ts",
+		{ ...modules, "$lib/store": store },
+		context,
+	)
+	const namespace = await load_module(
+		"shell/options.ts",
+		{ ...modules, "$lib/options": library },
+		context,
+	)
 	return {
+		create_store: store.create_store,
+		create_options: library.create_options,
+		range: library.range,
+		files,
+		write_paths,
+		saves,
 		options: namespace.default,
 		ui_scale: namespace.ui_scale as () => number,
-		collect_options: namespace.collect_options,
-		subscribe_options: namespace.subscribe_options,
+		collect_options: library.collect_options,
+		subscribe_options: library.subscribe_options,
 		surface_scale: namespace.surface_scale,
 		flush: namespace.flush_options as () => Promise<{
 			ok: boolean
@@ -132,6 +165,96 @@ async function load_options(
 		moves,
 	}
 }
+
+test("stores use caller paths and keep nested values and flushes independent", async () => {
+	const { create_store, files, write_paths, writes } = await load_options({})
+	files.set("/first.json", '{"nested":{"value":1,"keep":true}}')
+	files.set("/second.json", '{"nested":{"value":2}}')
+	const first = create_store("/first.json")
+	const second = create_store("/second.json")
+	assert.equal(first.get("nested.value"), 1)
+	assert.equal(second.get("nested.value"), 2)
+	first.set("nested.value", 3)
+	second.set("nested.value", 4)
+	first.del("nested.keep")
+	assert.equal((await first.flush()).ok, true)
+	assert.deepEqual(write_paths, ["/first.json"])
+	assert.deepEqual(writes, [{ nested: { value: 3 } }])
+	assert.equal((await second.flush()).ok, true)
+	assert.deepEqual(write_paths, ["/first.json", "/second.json"])
+	assert.deepEqual(JSON.parse(files.get("/second.json")!), {
+		nested: { value: 4 },
+	})
+	assert.equal(first.get("nested.value"), 3)
+	assert.equal(first.get("nested.keep"), undefined)
+})
+
+test("each store autosaves independently and flush cancels its pending debounce", async () => {
+	const { create_store, saves, write_paths, writes } = await load_options({})
+	const first = create_store("/first.json")
+	const second = create_store("/second.json")
+	const [first_save, second_save] = saves.slice(-2)
+	first.set("value", 1)
+	first.set("value", 2)
+	second.set("value", 3)
+	assert.equal(first_save.pending, true)
+	assert.equal(second_save.pending, true)
+	first_save.fire()
+	await tick()
+	assert.deepEqual(write_paths, ["/first.json"])
+	assert.deepEqual(writes, [{ value: 2 }])
+	assert.equal(second_save.pending, true)
+	assert.equal((await second.flush()).ok, true)
+	assert.equal(second_save.pending, false)
+	second_save.fire()
+	assert.equal((await first.flush()).ok, true)
+	assert.deepEqual(write_paths, ["/first.json", "/second.json"])
+	assert.deepEqual(writes, [{ value: 2 }, { value: 3 }])
+})
+
+test("unreadable store recovery does not block another store instance", async () => {
+	const { create_store, files, write_paths } = await load_options(
+		{},
+		undefined,
+		{ move_fails: true },
+	)
+	files.set("/broken.json", "{broken")
+	const broken = create_store("/broken.json")
+	const healthy = create_store("/healthy.json")
+	broken.set("value", 1)
+	healthy.set("value", 2)
+	const failed = await broken.flush()
+	assert.equal(failed.ok, false)
+	assert.match(failed.err.message, /unreadable and was not set aside/)
+	assert.equal((await healthy.flush()).ok, true)
+	assert.deepEqual(write_paths, ["/healthy.json"])
+	assert.equal(files.get("/broken.json"), "{broken")
+})
+
+test("independent option schemas share neither values nor subscriptions nor storage", async () => {
+	const { create_options, range, files, write_paths } = await load_options({})
+	files.set("/first.json", '{"level":2}')
+	files.set("/second.json", '{"level":3}')
+	const schema = { level: range(1, 0, 5) }
+	const first = create_options(schema, "/first.json")
+	const second = create_options(schema, "/second.json")
+	let calls = 0
+	first.options.level.subscribe(() => calls++)
+	assert.equal(first.options.level.peek(), 2)
+	assert.equal(second.options.level.peek(), 3)
+	assert.equal(second.options.level.set(4).ok, true)
+	assert.equal(first.options.level.peek(), 2)
+	assert.equal(calls, 0)
+	assert.equal(first.options.level.set(6).ok, false)
+	assert.equal(first.options.level.set(5).ok, true)
+	assert.equal(calls, 1)
+	assert.equal((await second.flush()).ok, true)
+	assert.deepEqual(write_paths, ["/second.json"])
+	assert.equal((await first.flush()).ok, true)
+	assert.deepEqual(write_paths, ["/second.json", "/first.json"])
+	assert.equal(JSON.parse(files.get("/first.json")!).level, 5)
+	assert.equal(JSON.parse(files.get("/second.json")!).level, 4)
+})
 
 test("loading valid options does not write the store", async () => {
 	const { options, flush, writes } = await load_options({
@@ -398,20 +521,20 @@ function log_heads() {
 test("store recovery logs why the store was unreadable and where it went", async () => {
 	await load_options("{broken")
 	assert.deepEqual(log_heads(), [
-		["option.store.load: Failed to load options store", "SyntaxError"],
-		["option.store.load: Unreadable options moved to /cache/options.json.bad"],
+		["store.load: Failed to load store", "SyntaxError"],
+		["store.load: Unreadable store moved to /cache/options.json.bad"],
 	])
 	logged.length = 0
 	await load_options("[1, 2]")
 	assert.deepEqual(log_heads(), [
-		["option.store.load: Options store does not contain an object"],
-		["option.store.load: Unreadable options moved to /cache/options.json.bad"],
+		["store.load: Store does not contain an object"],
+		["store.load: Unreadable store moved to /cache/options.json.bad"],
 	])
 	logged.length = 0
 	await load_options("{broken", undefined, { move_fails: true })
 	assert.deepEqual(log_heads(), [
-		["option.store.load: Failed to load options store", "SyntaxError"],
-		["option.store.load: Failed to set aside unreadable options", "Error"],
+		["store.load: Failed to load store", "SyntaxError"],
+		["store.load: Failed to set aside unreadable store", "Error"],
 	])
 })
 
@@ -423,7 +546,7 @@ test("an unpreparable store loads defaults and reports every failed save", async
 	)
 	assert.equal(options.scale.peek(), 100)
 	assert.deepEqual(log_heads(), [
-		["option.store.load: Failed to prepare options store", "Error"],
+		["store.load: Failed to prepare store", "Error"],
 	])
 	logged.length = 0
 	options.scale.set(120)
@@ -431,9 +554,7 @@ test("an unpreparable store loads defaults and reports every failed save", async
 	assert.equal(saved.ok, false)
 	assert.equal(saved.err.message, "read-only cache")
 	assert.deepEqual(writes, [])
-	assert.deepEqual(log_heads(), [
-		["option.store.save: Failed to save options store", "Error"],
-	])
+	assert.deepEqual(log_heads(), [["store.save: Failed to save store", "Error"]])
 })
 
 test("rejected values are logged with the option id", async () => {

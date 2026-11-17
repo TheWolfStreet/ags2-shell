@@ -97,9 +97,9 @@ async function load_pages(monitors: monitor[]) {
 				hidden_drag_icon: () => "hidden",
 			},
 			"$lib/ui": { is_dialog_dismissed: () => false },
+			"$lib/options": { Opt: class {} },
 			"$shell/options": {
 				default: fake_option(),
-				Opt: class {},
 				scaled: (px) => accessor(() => px),
 			},
 		},

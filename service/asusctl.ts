@@ -10,7 +10,8 @@ import {
 	ok,
 	type result,
 } from "$lib/result"
-import options, { type Opt } from "$shell/options"
+import type { Opt } from "$lib/options"
+import options from "$shell/options"
 import {
 	format_monitor_command,
 	is_internal_panel,

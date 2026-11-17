@@ -6,7 +6,8 @@ import app from "$lib/app"
 import env from "$lib/env"
 import { file_exists } from "$lib/files"
 import { attempt, log_error } from "$lib/result"
-import options, { subscribe_options } from "$shell/options"
+import { subscribe_options } from "$lib/options"
+import options from "$shell/options"
 import { build_runtime_css } from "./runtime_css"
 
 const runtime_css_debounce_ms = 20

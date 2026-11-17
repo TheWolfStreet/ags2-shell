@@ -66,7 +66,6 @@ const { default: Setter } = await load_module(
 		},
 		"$lib/icons": { default: icons },
 		"$lib/ui": { is_dialog_dismissed: () => false, read_value: read },
-		"$shell/options": { Opt: class {}, scaled: (px) => accessor(() => px) },
 		"widget/shared/icon_chooser": {
 			choose_icon: (anchor, on_pick) => choices.push({ anchor, on_pick }),
 		},

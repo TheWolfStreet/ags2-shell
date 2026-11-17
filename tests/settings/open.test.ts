@@ -50,9 +50,9 @@ async function settings_fixture({
 				calls.push(`move:${client.address}:${id}`),
 			raise_client: async (client) => calls.push(`raise:${client.address}`),
 		},
+		"$lib/options": { collect_options: () => [] },
 		"$shell/options": {
 			default: {},
-			collect_options: () => [],
 			scaled: (px: number) => px,
 		},
 	})
@@ -163,9 +163,9 @@ test("the pager selects the stack page bound to the settings stack", async () =>
 				return () => bound.splice(0)
 			},
 		},
+		"$lib/options": { collect_options: () => [] },
 		"$shell/options": {
 			default: {},
-			collect_options: () => [],
 			scaled: (px: number) => px,
 		},
 	})

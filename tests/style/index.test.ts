@@ -86,8 +86,8 @@ async function fixture({
 		},
 		"$lib/env": { default: { paths: { cfg: "/cfg" } } },
 		"$lib/files": { file_exists: () => css_exists },
-		"$shell/options": {
-			default: {},
+		"$shell/options": { default: {} },
+		"$lib/options": {
 			subscribe_options: (_options, prefixes: string[], callback) => {
 				events.push(`subscribe ${prefixes.join(",")}`)
 				subscribers.push(callback)

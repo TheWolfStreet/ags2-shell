@@ -207,8 +207,8 @@ async function fixture({
 		"$service/bluetooth_agent": {
 			start_bluetooth_agent: () => ({ ok: true, value: undefined }),
 		},
-		"$shell/options": {
-			default: options,
+		"$shell/options": { default: options },
+		"$lib/options": {
 			subscribe_options: (_tree, ids: string[], callback: () => void) => {
 				for (const id of ids) options.on_change(id, callback)
 				return () => {}
@@ -587,8 +587,8 @@ test("palette sampling accepts setter-sized wallpapers and rejects sources outsi
 				autotheme: { peek: () => true, subscribe() {} },
 				hyprland: { gaps: option(2), inactiveBorder: option("#000000") },
 			},
-			subscribe_options() {},
 		},
+		"$lib/options": { subscribe_options() {} },
 	}
 	const files = await load_module(
 		"lib/files.ts",

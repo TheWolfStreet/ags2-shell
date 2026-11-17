@@ -28,7 +28,8 @@ import { lua_string } from "$lib/lua"
 import { wallpaper_path, wallpaper_revision } from "$lib/wallpaper"
 import { start_bluetooth_agent } from "$service/bluetooth_agent"
 
-import options, { subscribe_options } from "$shell/options"
+import { subscribe_options } from "$lib/options"
+import options from "$shell/options"
 
 const { scheme, dark, light } = options.theme
 

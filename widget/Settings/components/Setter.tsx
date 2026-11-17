@@ -7,7 +7,7 @@ import Pango from "gi://Pango"
 import icons from "$lib/icons"
 import { attempt } from "$lib/result"
 import { is_dialog_dismissed, read_value, type maybe_accessor } from "$lib/ui"
-import { Opt } from "$shell/options"
+import type { Opt } from "$lib/options"
 import { choose_icon } from "widget/shared/icon_chooser"
 import { icon_tooltip } from "$lib/text"
 
