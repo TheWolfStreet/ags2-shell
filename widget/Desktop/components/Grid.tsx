@@ -418,6 +418,7 @@ export function DesktopGrid({
 
 	function place_icon(widget: Gtk.Widget, rectangle: slot_rect | undefined) {
 		if (!container || !rectangle) return
+		if (widget.get_parent() !== container) return
 		widget.set_size_request(rectangle.width, rectangle.height)
 		container.move(widget, rectangle.x, rectangle.y)
 	}
@@ -429,7 +430,16 @@ export function DesktopGrid({
 
 	function register_widget(path: string, widget: Gtk.Widget): void {
 		widgets.set(path, widget)
-		place_icon(widget, slot_rectangles.peek()[path])
+		if (widget.get_parent()) {
+			place_icon(widget, slot_rectangles.peek()[path])
+			return
+		}
+		const id = widget.connect("notify::parent", () => {
+			if (!widget.get_parent()) return
+			widget.disconnect(id)
+			if (widgets.get(path) === widget)
+				place_icon(widget, slot_rectangles.peek()[path])
+		})
 	}
 
 	function unregister_widget(path: string, widget: Gtk.Widget): void {

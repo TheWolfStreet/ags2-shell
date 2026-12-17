@@ -532,16 +532,38 @@ test("icons are laid out on their slots and follow slot changes", async () => {
 	})
 	const [list] = f.find("For")
 	const moves: unknown[][] = []
-	const widget = (name: string) => ({
-		set_size_request: (w, h) => moves.push([name, "size", w, h]),
-	})
+	const container = {
+		move: (w, x, y) => moves.push([w === one ? "one" : "other", "move", x, y]),
+	}
+	const widget = (name: string) => {
+		const handlers = new Map<number, () => void>()
+		let next_id = 1
+		let parent: unknown = null
+		return {
+			set_size_request: (w, h) => moves.push([name, "size", w, h]),
+			get_parent: () => parent,
+			connect: (signal: string, handler: () => void) => {
+				assert.equal(signal, "notify::parent")
+				handlers.set(next_id, handler)
+				return next_id++
+			},
+			disconnect: (id: number) => handlers.delete(id),
+			attach(to: unknown) {
+				parent = to
+				for (const handler of [...handlers.values()]) handler()
+			},
+			handler_count: () => handlers.size,
+		}
+	}
 	const one = widget("one")
 	const loose = widget("loose")
 	const render = (file) => list.props.children(file)
 	render({ path: "/d/one" })
 	const props = f.icons[0]
 	props.register_widget("/d/one", one)
+	one.attach(container)
 	assert.equal(moves.length, 0)
+	assert.equal(one.handler_count(), 0)
 	f.set_grid({
 		id: "monitor:a",
 		metrics: {
@@ -557,17 +579,28 @@ test("icons are laid out on their slots and follow slot changes", async () => {
 		files: [{ path: "/d/one" }, { path: "/d/two" }],
 		positions: { "/d/one": 0, "/d/two": 1 },
 	})
-	const container = {
-		move: (w, x, y) => moves.push([w === one ? "one" : "other", "move", x, y]),
-	}
 	fixed.props.$(container)
 	assert.deepEqual(moves.splice(0), [
 		["one", "size", 10, 10],
 		["one", "move", 0, 0],
 	])
+	loose.attach(container)
 	props.register_widget("/d/loose", loose)
 	assert.deepEqual(moves.splice(0), [])
-	props.register_widget("/d/two", widget("two"))
+	const two = widget("two")
+	props.register_widget("/d/two", two)
+	assert.deepEqual(moves.splice(0), [])
+	two.attach(container)
+	assert.deepEqual(moves.splice(0), [
+		["two", "size", 10, 10],
+		["other", "move", 10, 0],
+	])
+	assert.equal(two.handler_count(), 0)
+	const foreign = widget("foreign")
+	foreign.attach({})
+	props.register_widget("/d/two", foreign)
+	assert.deepEqual(moves.splice(0), [])
+	props.register_widget("/d/two", two)
 	assert.deepEqual(moves.splice(0), [
 		["two", "size", 10, 10],
 		["other", "move", 10, 0],
