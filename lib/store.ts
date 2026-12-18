@@ -132,13 +132,17 @@ export function create_store(path: string) {
 		const root = cache
 		if (!root) return
 
-		let node = root
+		const chain: Record<string, unknown>[] = [root]
 		for (let i = 0; i < parts.length - 1; i++) {
-			const next = node[parts[i]]
+			const next = chain[i][parts[i]]
 			if (!is_record(next)) return
-			node = next
+			chain.push(next)
 		}
-		delete node[parts[parts.length - 1]]
+		delete chain[chain.length - 1][parts[parts.length - 1]]
+		for (let i = chain.length - 1; i > 0; i--) {
+			if (Object.keys(chain[i]).length > 0) break
+			delete chain[i - 1][parts[i - 1]]
+		}
 		revision++
 		save.call()
 	}

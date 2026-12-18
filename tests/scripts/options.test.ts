@@ -327,8 +327,7 @@ test("invalid persisted launcher count is removed while valid font is retained",
 	assert.equal(options.launcher.apps.max.peek(), 6)
 	assert.equal((await flush()).ok, true)
 	assert.equal(writes.length, 1)
-	assert.equal(writes[0].font, "Sans 80")
-	assert.equal("max" in writes[0].launcher.apps, false)
+	assert.deepEqual(writes[0], { font: "Sans 80" })
 })
 
 test("launcher and color history limits retain valid bounds and reject invalid data", async () => {
@@ -360,8 +359,7 @@ test("negative persisted launcher counts are rejected without changing valid nei
 	assert.equal(options.font.peek(), "Sans 80")
 	assert.equal((await flush()).ok, true)
 	assert.equal(writes.length, 1)
-	assert.equal("max" in writes[0].launcher.apps, false)
-	assert.equal(writes[0].font, "Sans 80")
+	assert.deepEqual(writes[0], { font: "Sans 80" })
 })
 
 test("invalid persisted values are removed without replacing valid neighbors", async () => {
@@ -374,10 +372,7 @@ test("invalid persisted values are removed without replacing valid neighbors", a
 	assert.equal(options.theme.widget.opacity.peek(), 72)
 	assert.equal((await flush()).ok, true)
 	assert.equal(writes.length, 1)
-	assert.equal("scale" in writes[0], false)
-	assert.equal("scheme" in writes[0].theme, false)
-	assert.equal("bg" in writes[0].theme.dark, false)
-	assert.equal("blacklist" in writes[0].notifications, false)
+	assert.deepEqual(writes[0], { theme: { widget: { opacity: 72 } } })
 })
 
 test("set validates enums, numbers, colors, and string arrays before publishing", async () => {
@@ -597,4 +592,14 @@ test("options are collected by id and subscriptions follow prefixes", async () =
 	dispose()
 	options.scale.set(130)
 	assert.equal(calls, 2)
+})
+
+test("deleting the last nested value removes its emptied parents", async () => {
+	const { create_store, writes } = await load_options({})
+	const store = create_store("/pruned.json")
+	store.set("bar.launcher.width", 3)
+	store.set("theme.dark.bg", "#000")
+	store.del("bar.launcher.width")
+	assert.equal((await store.flush()).ok, true)
+	assert.deepEqual(writes.at(-1), { theme: { dark: { bg: "#000" } } })
 })
