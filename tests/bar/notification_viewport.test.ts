@@ -43,6 +43,7 @@ const notifications = compiled_functions(
 		"preview_box",
 		"fitted_size",
 		"natural_frame",
+		"is_cached_image",
 		"Preview",
 		"Content",
 		"Actions",
@@ -502,8 +503,10 @@ function natural_toast(summary, body, image, actions) {
         actions: action_row ? bounds(action_row, viewport) : null, action_buttons,
         close: bounds(close, viewport),
         lines: [title.get_layout().get_line_count(), message.get_layout().get_line_count()],
-        full_text: title.get_layout().get_text() === summary && message.get_layout().get_text() === body &&
-            !title.get_layout().is_ellipsized() && !message.get_layout().is_ellipsized() }
+        text_ok: title.get_layout().get_text() === summary && !title.get_layout().is_ellipsized() &&
+            (message.get_layout().is_ellipsized()
+                ? message.get_layout().get_line_count() === 6
+                : message.get_layout().get_text() === body) }
     if (action_row && result.vertical_scroll[0] > result.vertical_scroll[1]) {
         viewport.get_vadjustment().set_value(result.vertical_scroll[0] - result.vertical_scroll[1])
         const scrolled = new GLib.MainLoop(null, false)
@@ -731,7 +734,7 @@ window.destroy()
 					natural_popups.short.width,
 					JSON.stringify(natural_popups),
 				)
-				assert.ok(toast.full_text, JSON.stringify(natural_popups))
+				assert.ok(toast.text_ok, JSON.stringify(natural_popups))
 				assert.ok(
 					toast.scroll[0] <= toast.scroll[1] + 1,
 					JSON.stringify(natural_popups),

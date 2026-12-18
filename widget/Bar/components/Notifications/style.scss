@@ -30,7 +30,7 @@
 	box.content {
 		overlay.avatar,
 		overlay.preview {
-			margin-right: var(--spacing);
+			margin-right: var(--padding);
 
 			> picture {
 				border-radius: calc(var(--radius) * 0.8);
@@ -80,6 +80,11 @@ window.notifications {
 
 		button.close-button {
 			margin-left: calc(var(--popover-padding) + 1px);
+		}
+
+		box.content overlay.avatar,
+		box.content overlay.preview {
+			margin-right: var(--popover-padding);
 		}
 	}
 }

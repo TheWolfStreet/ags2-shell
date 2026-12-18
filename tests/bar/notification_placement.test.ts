@@ -410,8 +410,10 @@ function measure(window: Gtk.Widget, count: number, hover_card: Gtk.Widget | nul
         for (const item of [title, text]) {
             fits(item, window)
             check(item.get_wrap() && item.get_layout().get_line_count() > 1, "text did not wrap")
-            check(item.get_layout().get_text() === item.get_label() && !item.get_layout().is_ellipsized(), "text truncated")
         }
+        check(title.get_layout().get_text() === title.get_label() && !title.get_layout().is_ellipsized(), "summary truncated")
+        check(text.get_layout().is_ellipsized() && text.get_layout().get_line_count() === 6,
+            "long popup body not capped at six lines: " + text.get_layout().get_line_count())
         const preview = one(descendants, "preview") as Gtk.Overlay
         const shape = preview.get_child() as Gtk.Picture
         check((preview.get_last_child() as Gtk.Picture).get_paintable() === expected_texture, "preview has the wrong paintable")
@@ -424,6 +426,13 @@ function measure(window: Gtk.Widget, count: number, hover_card: Gtk.Widget | nul
             check(preview.get_visible() && preview.get_width() > 0 && preview.get_height() > 0,
                 "published preview is hidden or unallocated")
             fits(preview, window)
+            const [card_x] = bounds(card, window)
+            const [preview_x, , preview_width] = bounds(preview, window)
+            const [title_x] = bounds(title, window)
+            const left_gap = preview_x - card_x - scale_number / 100
+            const right_gap = title_x - (preview_x + preview_width)
+            check(Math.abs(left_gap - right_gap) <= 1,
+                "preview gaps differ: " + [left_gap, right_gap])
         } else {
             check(!preview.get_visible(), "preview visible before texture publishes")
         }
