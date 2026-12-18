@@ -58,6 +58,7 @@ stop_ags() {
 cleanup() {
   trap - INT TERM EXIT
   if [[ -n $ts_watch_pid ]]; then
+    pkill -P "$ts_watch_pid" 2>/dev/null || true
     kill "$ts_watch_pid" 2>/dev/null || true
     wait "$ts_watch_pid" 2>/dev/null || true
   fi
@@ -108,10 +109,11 @@ if $build_once; then exit 0; fi
 watch_events=close_write,create,delete,moved_to,moved_from
 (
   while true; do
-    if ! inotifywait -qre "$watch_events" --include '\.scss$' --exclude '(^|/)widgets\.scss$' "$root/style" "$root/widget"; then
+    if ! changed=$(inotifywait -qre "$watch_events" --format "%w%f" --include '\.scss$' "$root/style" "$root/widget"); then
       printf 'SCSS watcher failed\n' >&2
       exit 1
     fi
+    [[ $changed == */widgets.scss ]] && continue
     if ! "$root/style/compile/build.sh"; then
       printf 'SCSS compilation failed; watching for corrections\n' >&2
     fi
@@ -130,8 +132,13 @@ while true; do
   fi
   setsid ags run -g 4 shell/main.tsx "${shell_args[@]}" &
   ags_pid=$!
-  inotifywait -qre "$watch_events" --include '\.(ts|tsx)$' \
-    --exclude '(^|/)(node_modules|\.git|@girs)/' "$root" &
+  (
+    while changed=$(inotifywait -qre "$watch_events" --format "%w%f" \
+      --exclude '(^|/)(node_modules|\.git|@girs)(/|$)' "$root"); do
+      [[ $changed == *.ts || $changed == *.tsx ]] && exit 0
+    done
+    exit 1
+  ) &
   ts_watch_pid=$!
   if ! wait "$ts_watch_pid"; then
     printf 'TypeScript watcher failed\n' >&2
