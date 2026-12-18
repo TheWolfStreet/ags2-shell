@@ -261,9 +261,9 @@ export namespace Notifications {
 		)
 	}
 
-	function preview_box(persistent: boolean, avatar: boolean) {
+	function preview_box(attachment: boolean, avatar: boolean) {
 		if (avatar) return { width: 48, height: 48 }
-		if (persistent) return { width: 260, height: 160 }
+		if (attachment) return { width: 260, height: 160 }
 		return { width: 75, height: 75 }
 	}
 
@@ -294,14 +294,14 @@ export namespace Notifications {
 
 	function Preview({
 		image_path,
-		persistent,
+		attachment,
 		avatar,
 	}: {
 		image_path: string
-		persistent: boolean
+		attachment: boolean
 		avatar: boolean
 	}) {
-		const box = preview_box(persistent, avatar)
+		const box = preview_box(attachment, avatar)
 		const width = scaled(box.width)
 		const height = scaled(box.height)
 		const texture = create_texture_accessor(
@@ -314,19 +314,18 @@ export namespace Notifications {
 				? { width: width(), height: height() }
 				: fitted_size(texture(), width(), height()),
 		)
-		const shape =
-			persistent && !avatar ? (
-				<Gtk.Picture
-					paintable={createComputed(() => natural_frame(texture(), width()))}
-					heightRequest={fitted.as((size) => size.height)}
-					canShrink
-				/>
-			) : (
-				<box
-					widthRequest={fitted.as((size) => size.width)}
-					heightRequest={fitted.as((size) => size.height)}
-				/>
-			)
+		const shape = attachment ? (
+			<Gtk.Picture
+				paintable={createComputed(() => natural_frame(texture(), width()))}
+				heightRequest={fitted.as((size) => size.height)}
+				canShrink
+			/>
+		) : (
+			<box
+				widthRequest={fitted.as((size) => size.width)}
+				heightRequest={fitted.as((size) => size.height)}
+			/>
+		)
 		return (
 			<overlay
 				class={avatar ? "avatar" : "preview"}
@@ -352,10 +351,11 @@ export namespace Notifications {
 		avatar = false,
 	}: content_props) {
 		const body = body_text(notification.body)
+		const attachment = persistent && !avatar && !is_cached_image(image_path)
 		const preview = image_path ? (
 			<Preview
 				image_path={image_path}
-				persistent={persistent}
+				attachment={attachment}
 				avatar={avatar}
 			/>
 		) : null
@@ -363,9 +363,9 @@ export namespace Notifications {
 		return (
 			<box
 				class={`content${persistent ? " history" : ""}`}
-				orientation={persistent && !avatar ? VERTICAL : HORIZONTAL}
+				orientation={attachment ? VERTICAL : HORIZONTAL}
 			>
-				{(!persistent || avatar) && preview}
+				{!attachment && preview}
 				<box orientation={VERTICAL} hexpand>
 					<label
 						class="summary"
@@ -383,14 +383,15 @@ export namespace Notifications {
 							wrap
 							wrapMode={WORD_CHAR}
 							maxWidthChars={28}
+							lines={persistent ? -1 : 6}
+							ellipsize={persistent ? EllipsizeMode.NONE : EllipsizeMode.END}
 							hexpand
 							xalign={0}
-							tooltipText={body}
 							label={body}
 						/>
 					)}
 				</box>
-				{persistent && !avatar && preview}
+				{attachment && preview}
 			</box>
 		)
 	}
@@ -435,13 +436,17 @@ export namespace Notifications {
 		return image
 	}
 
+	function is_cached_image(image_path: string | null) {
+		const cache = `${GLib.get_user_cache_dir()}/astal/notifd/`
+		if (!image_path?.startsWith(cache)) return false
+		return /^\d+\.png$/.test(image_path.slice(cache.length))
+	}
+
 	function is_avatar(
 		notification: AstalNotifd.Notification,
 		image_path: string | null,
 	) {
-		const cache = `${GLib.get_user_cache_dir()}/astal/notifd/`
-		if (!image_path?.startsWith(cache)) return false
-		if (!/^\d+\.png$/.test(image_path.slice(cache.length))) return false
+		if (!is_cached_image(image_path)) return false
 		return notification.get_category()?.startsWith("im.") === true
 	}
 

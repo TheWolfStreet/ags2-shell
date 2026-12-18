@@ -216,7 +216,8 @@ test("history preserves complete text and hides expired own actions without hidi
 	const summary = view.nodes.find((item) => item.props.class === "summary")
 	const body = view.nodes.find((item) => item.props.class === "body")
 	assert.equal(summary.props.lines, undefined)
-	assert.equal(body.props.lines, undefined)
+	assert.equal(body.props.lines, -1)
+	assert.equal(body.props.tooltipText, undefined)
 	assert.equal(
 		summary.props.label,
 		"Screenshot with a full descriptive summary",
@@ -254,10 +255,9 @@ test("DND blocks new popups but does not close an already displayed popup", asyn
 	const view = await render_notification(false, [
 		{ id: "external-id", label: "External" },
 	])
-	assert.equal(
-		view.nodes.find((item) => item.props.class === "body").props.lines,
-		undefined,
-	)
+	const popup_body = view.nodes.find((item) => item.props.class === "body")
+	assert.equal(popup_body.props.lines, 6)
+	assert.equal(popup_body.props.tooltipText, undefined)
 	const viewport = view.nodes.find((item) => item.type === "scrolledwindow")
 	assert.equal(viewport.props.widthRequest(), 350)
 	assert.equal(viewport.props.hscrollbarPolicy, 3)
@@ -449,7 +449,7 @@ test("explicit message-image metadata uses compact left-side avatars independent
 		}
 })
 
-test("explicit attachment paths and cached non-message previews remain attachment images", async () => {
+test("file images are attachments and cached image data sits beside the text", async () => {
 	for (const details of [
 		{
 			app_name: "Telegram Desktop",
@@ -471,6 +471,24 @@ test("explicit attachment paths and cached non-message previews remain attachmen
 			image: "/home/user/.cache/astal/notifd/../../attachment.png",
 		},
 		{
+			app_name: "Signal",
+			image: "/home/user/.cache/astal/notifd/avatar.png",
+			notification: {
+				get_category: () => "im.received",
+			},
+		},
+	]) {
+		const view = await render_notification(true, [], details)
+		const content = view.nodes.find(
+			(item) => item.props.class === "content history",
+		)
+		assert.equal(content.props.orientation, 1)
+		const frame = content.children[1]
+		assert.equal(frame.props.class, "preview")
+		assert.equal(frame.children[0].props.heightRequest(), 160)
+	}
+	for (const details of [
+		{
 			app_name: "Transfer",
 			image: "/home/user/.cache/astal/notifd/123456.png",
 			notification: {
@@ -479,22 +497,8 @@ test("explicit attachment paths and cached non-message previews remain attachmen
 		},
 		{ app_name: "Signal", image: "/home/user/.cache/astal/notifd/123456.png" },
 		{
-			app_name: "Signal",
-			image: "/home/user/.cache/astal/notifd/avatar.png",
-			notification: {
-				get_category: () => "im.received",
-			},
-		},
-		{
-			app_name: "Unrecognized App",
+			app_name: "LibreWolf",
 			image: "/home/user/.cache/astal/notifd/123456.png",
-		},
-		{
-			app_name: "Screenshot",
-			image: "/home/user/.cache/astal/notifd/123456.png",
-			notification: {
-				get_app_icon: () => "image-x-generic-symbolic",
-			},
 		},
 		{
 			app_name: "Discord",
@@ -509,10 +513,10 @@ test("explicit attachment paths and cached non-message previews remain attachmen
 		const content = view.nodes.find(
 			(item) => item.props.class === "content history",
 		)
-		assert.equal(content.props.orientation, 1)
-		const frame = content.children[1]
+		assert.equal(content.props.orientation, 2)
+		const frame = content.children[0]
 		assert.equal(frame.props.class, "preview")
-		assert.equal(frame.children[0].props.heightRequest(), 160)
+		assert.equal(frame.children[0].props.heightRequest(), 75)
 	}
 })
 
