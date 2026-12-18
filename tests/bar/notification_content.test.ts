@@ -257,6 +257,10 @@ test("DND blocks new popups but does not close an already displayed popup", asyn
 	])
 	const popup_body = view.nodes.find((item) => item.props.class === "body")
 	assert.equal(popup_body.props.lines, 6)
+	assert.equal(
+		popup_body.props.label,
+		"First line Saved to /home/user/Pictures/very-long-full-original-name.png",
+	)
 	assert.equal(popup_body.props.tooltipText, undefined)
 	const viewport = view.nodes.find((item) => item.type === "scrolledwindow")
 	assert.equal(viewport.props.widthRequest(), 350)

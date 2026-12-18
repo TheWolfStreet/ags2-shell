@@ -350,7 +350,8 @@ export namespace Notifications {
 		persistent,
 		avatar = false,
 	}: content_props) {
-		const body = body_text(notification.body)
+		const full_body = body_text(notification.body)
+		const body = persistent ? full_body : full_body.replace(/\s*\n\s*/g, " ")
 		const attachment = persistent && !avatar && !is_cached_image(image_path)
 		const preview = image_path ? (
 			<Preview
