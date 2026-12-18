@@ -909,3 +909,13 @@ test("a client opened under the cursor on the active desktop takes focus", async
 	at(299, 149)
 	assert.deepEqual(f.focused, [client, client])
 })
+
+test("column counts are only kept for monitors that own desktop files", async () => {
+	const f = await fixture()
+	f.window()
+	await f.scan([file])
+	f.resize(5)
+	f.resize(6, "monitor:headless-7")
+	f.flush()
+	assert.deepEqual(f.layout().columns, { "monitor:screen": 5 })
+})

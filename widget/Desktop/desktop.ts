@@ -113,7 +113,17 @@ function decode_layout(value: unknown): desktop_layout {
 			const columns = sanitize_column_count(raw_columns)
 			if (columns) layout.columns[normalize_monitor_id(raw_id)] = columns
 		}
-	return layout
+	return { ...layout, columns: owned_columns(layout) }
+}
+
+function owned_columns(layout: desktop_layout): Record<string, number> {
+	const owners = new Set(
+		Object.values(layout.placements).map((placement) => placement.monitor),
+	)
+	const columns: Record<string, number> = {}
+	for (const [id, count] of Object.entries(layout.columns))
+		if (owners.has(id)) columns[id] = count
+	return columns
 }
 
 function load_layout(): desktop_layout {
@@ -277,10 +287,11 @@ const clipboard_handler = clipboard?.connect("changed", () => {
 })
 
 function write_layout(): result<void> {
+	const layout = desktop_layout.peek()
 	const written = attempt(() =>
 		GLib.file_set_contents(
 			cache_file,
-			JSON.stringify(desktop_layout.peek(), null, 2),
+			JSON.stringify({ ...layout, columns: owned_columns(layout) }, null, 2),
 		),
 	)
 	if (!written.ok) return written
