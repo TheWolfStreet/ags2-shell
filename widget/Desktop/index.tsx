@@ -28,8 +28,9 @@ function match_monitor(
 	monitor: Gdk.Monitor,
 	monitors: AstalHyprland.Monitor[],
 	geometry = monitor.get_geometry(),
+	connector_name = monitor.get_connector(),
 ) {
-	const connector = monitor.get_connector()?.toLowerCase() ?? ""
+	const connector = connector_name?.toLowerCase() ?? ""
 	const match =
 		monitors.find((item) => item.name?.toLowerCase() === connector) ??
 		monitors.find(
@@ -46,8 +47,15 @@ function monitor_key(
 	monitor: Gdk.Monitor,
 	monitors: AstalHyprland.Monitor[],
 	geometry = monitor.get_geometry(),
+	connector_name = monitor.get_connector(),
 ): string {
-	const { connector, match } = match_monitor(monitor, monitors, geometry)
+	if (geometry.width <= 0 || geometry.height <= 0) return ""
+	const { connector, match } = match_monitor(
+		monitor,
+		monitors,
+		geometry,
+		connector_name,
+	)
 	if (match?.name) return `monitor:${match.name.toLowerCase()}`
 	if (connector) return `monitor:${connector}`
 	return `monitor:${geometry.x}:${geometry.y}:${geometry.width}x${geometry.height}`
@@ -96,8 +104,9 @@ export namespace Desktop {
 		let window: Gtk.Window | undefined
 		const hypr_monitors = createBinding(hyprland, "monitors")
 		const geometry = createBinding(gdkmonitor, "geometry")
+		const connector = createBinding(gdkmonitor, "connector")
 		const id = createComputed(() =>
-			monitor_key(gdkmonitor, hypr_monitors() ?? [], geometry()),
+			monitor_key(gdkmonitor, hypr_monitors() ?? [], geometry(), connector()),
 		)
 		const grid_metrics = createComputed(() => {
 			const { geometry: monitor_geometry } = match_monitor(
@@ -117,7 +126,8 @@ export namespace Desktop {
 		const grid = createComputed(() => get_desktop_grid(id()))
 
 		function report_grid(): void {
-			resize_desktop_grid(id.peek(), grid_metrics.peek())
+			const key = id.peek()
+			if (key) resize_desktop_grid(key, grid_metrics.peek())
 		}
 
 		function report_monitors(): void {
@@ -130,7 +140,9 @@ export namespace Desktop {
 					return connector === null || live.has(connector)
 				})
 				.map((item) => monitor_key(item, connected))
-			set_desktop_monitors(ids, ids[0] ?? id.peek())
+				.filter((key) => key !== "")
+			const primary = ids[0] ?? id.peek()
+			if (primary) set_desktop_monitors(ids, primary)
 		}
 
 		report_grid()
@@ -143,6 +155,7 @@ export namespace Desktop {
 		const unsubscribers = [
 			grid_metrics.subscribe(report_grid),
 			id.subscribe(report_grid),
+			id.subscribe(report_monitors),
 			hypr_monitors.subscribe(report_monitors),
 		]
 		const drag = create_desktop_drag_controller(grid)

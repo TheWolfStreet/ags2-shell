@@ -8,6 +8,7 @@ import {
 	with_hyprland_command,
 	flush_ticks as settle,
 	push_idle,
+	subscribe_set,
 } from "../helpers.ts"
 
 const path = "/mock/Desktop/keep"
@@ -120,9 +121,41 @@ async function fixture({
 		operations[name] = () => {
 			throw new Error(`unexpected ${name}`)
 		}
+	let connector: string | null = "screen"
+	let monitor_size = { width: 400, height: 900 }
 	const monitor = {
-		get_geometry: () => ({ x: 0, y: 0, width: 400, height: 900 }),
-		get_connector: () => "screen",
+		get_geometry: () => ({ x: 0, y: 0, ...monitor_size }),
+		get_connector: () => connector,
+	}
+	const leading_monitors: (typeof monitor)[] = []
+	type subscribers = Set<() => void>
+	const monitor_subscribers = {
+		geometry: new Set<() => void>(),
+		connector: new Set<() => void>(),
+	}
+	let tracking: Set<subscribers> | null = null
+	const notify_all = (callbacks: subscribers) => {
+		for (const callback of [...callbacks]) callback()
+	}
+	const tracked = (read: () => unknown, callbacks: subscribers) =>
+		accessor(() => {
+			tracking?.add(callbacks)
+			return read()
+		}, subscribe_set(callbacks))
+	const computed = (compute: () => unknown) => {
+		const callbacks: subscribers = new Set()
+		const notify = () => notify_all(callbacks)
+		return tracked(() => {
+			const outer = tracking
+			const sources = new Set<subscribers>()
+			tracking = sources
+			try {
+				return compute()
+			} finally {
+				tracking = outer
+				for (const source of sources) source.add(notify)
+			}
+		}, callbacks)
 	}
 	const hypr_handlers = new Map<string, (...args: any[]) => void>()
 	const focused: unknown[] = []
@@ -146,15 +179,20 @@ async function fixture({
 	}
 	const app = {
 		connect: (_name, fn) => shutdown.push(fn),
-		get_monitors: () => [monitor],
+		get_monitors: () => [...leading_monitors, monitor],
 	}
 	const ags = {
 		createState: create_state,
-		createComputed: accessor,
-		createBinding: (object, property) =>
-			property === "monitors"
-				? object.monitors
-				: accessor(() => object.get_geometry()),
+		createComputed: computed,
+		createBinding: (object, property) => {
+			if (property === "monitors") return object.monitors
+			if (property === "connector")
+				return tracked(
+					() => object.get_connector(),
+					monitor_subscribers.connector,
+				)
+			return tracked(() => object.get_geometry(), monitor_subscribers.geometry)
+		},
 		onCleanup: () => {},
 	}
 	const gtk = {
@@ -267,6 +305,15 @@ async function fixture({
 		monitors,
 		existing,
 		window: () => index.Desktop.Window({ gdkmonitor: monitor }),
+		leading_monitors,
+		set_connector: (name: string | null) => {
+			connector = name
+			notify_all(monitor_subscribers.connector)
+		},
+		resize_monitor: (width: number, height: number) => {
+			monitor_size = { width, height }
+			notify_all(monitor_subscribers.geometry)
+		},
 		hyprland,
 		focused,
 		client_added: (client) =>
@@ -918,4 +965,69 @@ test("column counts are only kept for monitors that own desktop files", async ()
 	f.resize(6, "monitor:headless-7")
 	f.flush()
 	assert.deepEqual(f.layout().columns, { "monitor:screen": 5 })
+})
+
+test("a monitor that appears before it is configured owns nothing and reports itself once it settles", async () => {
+	const f = await fixture()
+	const fresh = desktop_entry("fresh")
+	const stray = desktop_entry("stray")
+	f.set_connector(null)
+	f.resize_monitor(0, 0)
+	f.window()
+	await f.scan([file, fresh, stray])
+	assert.equal(f.desktop.monitor_of_desktop_path(fresh.path), "monitor:screen")
+	assert.equal(f.grid("").metrics, null)
+	f.resize(2, "monitor:gone")
+	f.desktop.move_desktop_files({
+		to: "monitor:gone",
+		paths: [stray.path],
+		slot: 0,
+	})
+	f.resize_monitor(400, 900)
+	f.set_connector("screen")
+	assert.deepEqual(
+		f
+			.grid()
+			.files.map((item) => item.name)
+			.sort(),
+		["fresh", "keep", "stray"],
+	)
+})
+
+test("a connector that arrives before the geometry does not resize the grid", async () => {
+	const f = await fixture()
+	f.set_connector(null)
+	f.resize_monitor(0, 0)
+	f.window()
+	await f.scan([file])
+	const saves = f.saves()
+	f.set_connector("screen")
+	assert.equal(f.grid().metrics, null)
+	assert.equal(f.saves(), saves)
+	f.resize_monitor(400, 900)
+	assert.notEqual(f.grid().metrics, null)
+})
+
+test("an unconfigured monitor listed first does not displace the primary monitor", async () => {
+	const f = await fixture()
+	const stray = desktop_entry("stray")
+	f.leading_monitors.push({
+		get_geometry: () => ({ x: 0, y: 0, width: 0, height: 0 }),
+		get_connector: () => null,
+	})
+	f.window()
+	await f.scan([file, stray])
+	f.resize(2, "monitor:gone")
+	f.desktop.move_desktop_files({
+		to: "monitor:gone",
+		paths: [stray.path],
+		slot: 0,
+	})
+	assert.deepEqual(
+		f
+			.grid()
+			.files.map((item) => item.name)
+			.sort(),
+		["keep", "stray"],
+	)
 })
