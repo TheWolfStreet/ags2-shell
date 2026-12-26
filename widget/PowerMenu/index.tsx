@@ -1,20 +1,21 @@
+import app from "$lib/app"
+
 import { createState, With } from "ags"
 import { execAsync } from "ags/process"
 import { Gtk } from "ags/gtk4"
-import app from "$lib/app"
-
-import { PopupWindow } from "widget/shared/PopupWindow"
-import { PanelButton } from "widget/Bar/components/PanelButton"
 
 import icons from "$lib/icons"
-import { attempt_async } from "$lib/result"
+import { attempt_async, log_error } from "$lib/result"
 
 import options, { scaled } from "$shell/options"
+
+import { PopupWindow, type PopupWindowImpl } from "widget/shared/PopupWindow"
+import { PanelButton } from "widget/Bar/components/PanelButton"
 
 export namespace PowerMenu {
 	const { END } = Gtk.Align
 	const { CROSSFADE } = Gtk.RevealerTransitionType
-	const { VERTICAL, HORIZONTAL } = Gtk.Orientation
+	const { HORIZONTAL, VERTICAL } = Gtk.Orientation
 	const { layout, labels } = options.powermenu
 
 	export function Button() {
@@ -29,8 +30,8 @@ export namespace PowerMenu {
 		return (
 			<PopupWindow
 				name="powermenu"
-				transitionType={CROSSFADE}
 				application={app}
+				transition_type={CROSSFADE}
 			>
 				<box class={layout.as((value) => `powermenu horizontal ${value}`)}>
 					<With value={layout}>
@@ -44,6 +45,7 @@ export namespace PowerMenu {
 										<ActionButton action="sleep" />
 									</box>
 								)
+
 							if (value === "box")
 								return (
 									<box>
@@ -69,6 +71,7 @@ export namespace PowerMenu {
 		const verification = verification_window()
 		if (!verification || verification.is_visible() || action_pending.peek())
 			return
+
 		set_selected_action(action)
 		set_action_error("")
 		verification.show()
@@ -78,8 +81,8 @@ export namespace PowerMenu {
 		return (
 			<PopupWindow
 				name="verification"
-				transitionType={CROSSFADE}
 				application={app}
+				transition_type={CROSSFADE}
 				onNotifyVisible={(window) => {
 					if (window.visible) cancel_button?.grab_focus()
 				}}
@@ -122,7 +125,7 @@ export namespace PowerMenu {
 	type action_type = "sleep" | "reboot" | "logout" | "shutdown"
 
 	function verification_window() {
-		return app.get_window("verification")
+		return app.get_window("verification") as PopupWindowImpl | undefined
 	}
 
 	async function run_selected_action() {
@@ -132,15 +135,16 @@ export namespace PowerMenu {
 		set_action_pending(true)
 		verification_window()?.hide()
 		app.get_window("powermenu")?.hide()
+
 		const ran = await attempt_async(() =>
 			execAsync(String(options.powermenu[action].peek())),
 		)
-		set_action_pending(false)
-		if (ran.ok) return
 
-		console.error(`powermenu.${action}: Failed to run action`, ran.err)
+		set_action_pending(false)
+		if (log_error(ran, `powermenu.${action}: Failed to run action`)) return
 		set_action_error(`Could not ${action}. Check the shell log.`)
-		verification_window()?.show()
+		verification_window()?.set_requested_visible(true)
+		cancel_button?.grab_focus()
 	}
 
 	const action_titles: Record<action_type, string> = {
@@ -152,6 +156,7 @@ export namespace PowerMenu {
 
 	const [selected_action, set_selected_action] =
 		createState<action_type | null>(null)
+
 	const [action_pending, set_action_pending] = createState(false)
 	const [action_error, set_action_error] = createState("")
 	let cancel_button: Gtk.Button | null = null

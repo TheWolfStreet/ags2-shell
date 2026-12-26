@@ -2,12 +2,10 @@ import { createState, For, onCleanup } from "ags"
 import { readFile, writeFileAsync } from "ags/file"
 import { Gdk, Gtk } from "ags/gtk4"
 import { execAsync } from "ags/process"
+
 import { debounce, idle, type timer } from "$lib/time"
-
-import Gio from "gi://Gio"
-
 import env from "$lib/env"
-import { ensure_file, file_size } from "$lib/files"
+import { ensure_file, file_size, is_not_found_error } from "$lib/files"
 import { copy_to_clipboard } from "$lib/clipboard"
 import icons from "$lib/icons"
 import {
@@ -19,17 +17,18 @@ import {
 	type result,
 	unwrap_or,
 } from "$lib/result"
-import { notify, notify_missing_programs } from "$lib/notifications"
-import { PanelButton } from "../PanelButton"
-import {
-	create_animated_popover,
-	follow_bar_position,
-} from "widget/shared/animated_popover"
+import { notify, notify_missing_programs } from "$lib/notification_daemon"
+
 import options from "$shell/options"
 
-const color_history_file = `${env.paths.cache.base}/colors.json`
+import { create_animated_popover } from "widget/shared/animated_popover"
+
+import { PanelButton } from "../PanelButton"
+
+const color_history_file = `${env.paths.cache}/colors.json`
 const hex_color = /^#[0-9a-fA-F]{6}$/
 const max_pending_picks = 8
+const color_save_delay_ms = 1000
 
 function keep_recent(list: string[]) {
 	const limit = options.colorpicker.maxColors.peek()
@@ -38,12 +37,9 @@ function keep_recent(list: string[]) {
 }
 
 function read_color_history(): result<string[]> {
-	const file = Gio.File.new_for_path(color_history_file)
-	if (!file.query_exists(null)) return ok([])
-
 	const size = file_size(color_history_file)
-	if (!size.ok) return size
-	if (size.value > 64_000) return err(new Error("Color history exceeds 64 KB"))
+	if (!size.ok) return is_not_found_error(size.err) ? ok([]) : size
+	if (size.value > 64_000) return err("Color history exceeds 64 KB")
 
 	const parsed = attempt((): unknown =>
 		JSON.parse(readFile(color_history_file) || "[]"),
@@ -65,10 +61,11 @@ const [colors, set_colors] = createState(
 		"colorpicker.load: Failed to load saved colors",
 	),
 )
+
 let notification_id = 0
 let pending_pick: Promise<void> = Promise.resolve()
 let queued_picks = 0
-let saving = false
+let saving: Promise<void> | null = null
 let dirty = false
 
 async function write_color_history(snapshot: string): Promise<result<void>> {
@@ -87,16 +84,21 @@ async function flush_color_history() {
 	}
 }
 
-const save_colors = debounce(1000, async () => {
-	if (saving) return
-	saving = true
-	try {
-		await flush_color_history()
-	} finally {
-		saving = false
+const save_colors = debounce(color_save_delay_ms, () => {
+	if (saving) return saving
+
+	saving = flush_color_history().finally(() => {
+		saving = null
 		if (dirty) save_colors.call()
-	}
+	})
+	return saving
 })
+
+export async function flush_colors() {
+	do {
+		await save_colors.flush()
+	} while (dirty || saving)
+}
 
 function store_colors(next: string[]) {
 	set_colors(next)
@@ -109,6 +111,7 @@ function pick_color(existing?: string) {
 		console.warn("colorpicker.pick: Too many pending requests")
 		return
 	}
+
 	queued_picks++
 	pending_pick = pending_pick.then(async () => {
 		const picked = await attempt_async(() => run_pick(existing))
@@ -121,11 +124,22 @@ async function read_screen_color() {
 	const picked = await attempt_async(() =>
 		execAsync(["hyprpicker", "-r", "--format=hex"]),
 	)
-	if (!picked.ok) return null
+	if (!picked.ok) {
+		const reason = String(
+			picked.err instanceof Error ? picked.err.message : picked.err,
+		).trim()
+		if (reason) log_error(picked, "colorpicker.pick: Failed to pick color")
+		return null
+	}
+
 	const color = picked.value
 		.replace("[ERR] renderSurface: PBUFFER null", "")
 		.trim()
-	if (!hex_color.test(color)) return null
+	if (!color) return null
+	if (!hex_color.test(color)) {
+		console.error("colorpicker.pick: Invalid color output", color)
+		return null
+	}
 	return color
 }
 
@@ -136,6 +150,7 @@ function required_programs(existing?: string) {
 
 async function run_pick(existing?: string) {
 	if (!notify_missing_programs(...required_programs(existing))) return
+
 	const color = existing || (await read_screen_color())
 	if (!color) return
 
@@ -163,31 +178,29 @@ async function run_pick(existing?: string) {
 
 function trim_to_limit() {
 	if (colors.peek().length <= options.colorpicker.maxColors.peek()) return
+
 	store_colors(keep_recent(colors.peek()))
 }
 
 export function ColorPicker() {
 	const popover = create_color_popover()
 	let popup_timer: timer | null = null
-	const stop_following = follow_bar_position(popover)
-	const limit_unsubscribe =
+	const unsubscribe_limit =
 		options.colorpicker.maxColors.subscribe(trim_to_limit)
 	onCleanup(() => {
-		stop_following()
-		limit_unsubscribe()
+		unsubscribe_limit()
 		popup_timer?.cancel()
-		popover.unparent()
 	})
 
 	function open_history() {
 		if (colors.peek().length === 0) return
+
 		popup_timer?.cancel()
 		popup_timer = idle(() => {
 			popup_timer = null
 			popover.popup()
 		})
 	}
-
 	return (
 		<PanelButton
 			tooltipText={colors.as(
@@ -223,29 +236,34 @@ function clear_hover(container: Gtk.Widget) {
 }
 
 function create_color_popover() {
-	const { popover, revealer, dispose } = create_animated_popover(
-		Gtk.PositionType.BOTTOM,
-		false,
-	)
+	const { popover, revealer, dispose } = create_animated_popover({
+		menu: false,
+	})
+
 	let swatches: Gtk.Widget | null = null
 	let settled = false
-	const unsettle = () => {
+
+	function unsettle() {
 		settled = false
 		if (swatches) clear_hover(swatches)
 	}
+
 	const closed_handler = popover.connect("closed", unsettle)
-	const revealed_handler = revealer.connect("notify::child-revealed", () => {
-		if (revealer.get_child_revealed()) settled = true
-	})
-	const closing_handler = revealer.connect("notify::reveal-child", () => {
-		if (!revealer.get_reveal_child()) unsettle()
-	})
+	const handlers = [
+		revealer.connect("notify::child-revealed", () => {
+			if (revealer.get_child_revealed()) settled = true
+		}),
+		revealer.connect("notify::reveal-child", () => {
+			if (!revealer.get_reveal_child()) unsettle()
+		}),
+	]
+
 	onCleanup(() => {
 		popover.disconnect(closed_handler)
-		revealer.disconnect(revealed_handler)
-		revealer.disconnect(closing_handler)
+		for (const handler of handlers) revealer.disconnect(handler)
 		dispose()
 	})
+
 	popover.set_focusable(false)
 	revealer.set_focusable(false)
 	revealer.set_child(

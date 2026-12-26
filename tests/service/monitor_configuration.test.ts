@@ -1,11 +1,11 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+
 import * as lua from "../../lib/lua.ts"
 import { load_module } from "../load_module.ts"
 
 const { format_monitor_command, is_monitor_settings } = await load_module(
 	"service/monitor_configuration.ts",
-	{ "$lib/lua": lua },
 )
 
 const panel = {

@@ -1,23 +1,11 @@
-import { createBinding, createComputed, With } from "ags"
+import { createMemo, With } from "ags"
 import { Gdk, Gtk } from "ags/gtk4"
 
-import type AstalHyprland from "gi://AstalHyprland"
-
 import icons from "$lib/icons"
-import { decode_size } from "$lib/pixels"
-import { create_texture_accessor } from "$lib/textures"
-import { type maybe_accessor, read_value } from "$lib/ui"
+import { create_texture_accessor, decode_size } from "$lib/textures"
+import { type maybe_accessor, read_value } from "$lib/gtk"
 
-export function client_identity(client: AstalHyprland.Client) {
-	return {
-		class: createBinding(client, "class")(),
-		initialClass: createBinding(client, "initialClass")(),
-		title: createBinding(client, "title")(),
-		initialTitle: createBinding(client, "initialTitle")(),
-	}
-}
-
-function render_icon(icon: string, size: number) {
+function IconContent({ icon, size }: { icon: string; size: number }) {
 	if (icon.includes("/")) {
 		const texture = create_texture_accessor(icon, decode_size(size))
 		const loaded = texture.as((value) => value !== null)
@@ -41,16 +29,15 @@ function render_icon(icon: string, size: number) {
 			</box>
 		)
 	}
-
 	return (
 		<image
+			halign={Gtk.Align.CENTER}
+			valign={Gtk.Align.CENTER}
 			visible={Boolean(icon)}
 			iconName={icon}
 			pixelSize={size}
 			widthRequest={size}
 			heightRequest={size}
-			halign={Gtk.Align.CENTER}
-			valign={Gtk.Align.CENTER}
 			useFallback
 		/>
 	)
@@ -59,28 +46,27 @@ function render_icon(icon: string, size: number) {
 export function ApplicationIcon({
 	icon,
 	size,
-	halign = Gtk.Align.CENTER,
-	valign = Gtk.Align.CENTER,
 }: {
 	icon: maybe_accessor<string>
 	size: maybe_accessor<number>
-	halign?: Gtk.Align
-	valign?: Gtk.Align
 }) {
-	const values = createComputed(() => ({
-		icon: read_value(icon),
-		size: read_value(size),
-	}))
+	const values = createMemo(
+		() => ({
+			icon: read_value(icon) ?? "",
+			size: read_value(size),
+		}),
+		{ equals: (a, b) => a.icon === b.icon && a.size === b.size },
+	)
 	return (
 		<box
 			class="application-icon"
+			halign={Gtk.Align.CENTER}
+			valign={Gtk.Align.CENTER}
 			widthRequest={values.as((value) => value.size)}
 			heightRequest={values.as((value) => value.size)}
-			halign={halign}
-			valign={valign}
 		>
 			<With value={values}>
-				{(value) => render_icon(value.icon, value.size)}
+				{(value) => <IconContent icon={value.icon} size={value.size} />}
 			</With>
 		</box>
 	)

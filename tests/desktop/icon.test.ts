@@ -1,43 +1,56 @@
 import assert from "node:assert/strict"
-import test from "node:test"
+import test, { type TestContext } from "node:test"
+
 import { load_module } from "../load_module.ts"
 import * as icons from "../../lib/icons.ts"
-import {
-	nodes,
-	state_scope,
-	make_flat as make,
-	immediate_idle,
-} from "../helpers.ts"
+import { create_jsx, gnim, immediate_idle, mount, nodes } from "../helpers.ts"
 
 const primary = 1
 const secondary = 3
 const control = 4
 const shift = 1
 
-async function fixture(file: Record<string, unknown> = {}) {
-	const { make_accessor, state } = state_scope()
+class fake_label {
+	create_pango_layout() {
+		let text = ""
+		return {
+			set_font_description() {},
+			set_text(value: string) {
+				text = value
+			},
+			get_pixel_size: () => [text.length * 7],
+		}
+	}
+}
+
+async function icon_fixture(
+	t: TestContext,
+	file: Record<string, unknown> = {},
+) {
 	const calls: unknown[][] = []
 	const record =
 		(name: string) =>
 		(...args) =>
 			calls.push([name, ...args])
-	const [selected, set_selected] = state<string[]>([])
-	const [rename_path, set_rename_path] = state<string | null>(null)
-	const [rename_value] = state("renamed")
-	const [drag_state, set_drag_state] = state<{ paths: string[] }>({ paths: [] })
-	const [metrics, set_metrics] = state({
+
+	const [selected, set_selected] = gnim.createState([] as string[])
+	const [rename_path, set_rename_path] = gnim.createState(null as string | null)
+	const [rename_value, set_name] = gnim.createState("renamed")
+	const [dragged_paths, set_dragged_paths] = gnim.createState(new Set<string>())
+	const [metrics, set_metrics] = gnim.createState({
 		icon_px: 56,
 		cell_px: 100,
-		label_chars: 9,
 	})
-	const [selected_paths, set_selected_paths] = state(new Set<string>())
-	const [dragged_paths, set_dragged_paths] = state(new Set<string>())
-	const [cut_paths, set_cut_paths] = state(new Set<string>())
+	const [clipboard, set_clipboard] = gnim.createState(
+		null as {
+			operation: string
+			paths: string[]
+		} | null,
+	)
+
+	const jsx = create_jsx()
 	const imports = {
-		ags: {
-			createComputed: (fn) => make_accessor(fn),
-			onCleanup: record("cleanup"),
-		},
+		ags: gnim,
 		"ags/gtk4": {
 			Gdk: {
 				BUTTON_PRIMARY: primary,
@@ -45,33 +58,61 @@ async function fixture(file: Record<string, unknown> = {}) {
 				ModifierType: { CONTROL_MASK: control, SHIFT_MASK: shift },
 			},
 			Gtk: {
-				Align: { START: 0, CENTER: 1, FILL: 2, END: 3 },
+				Align: { START: 1, CENTER: 3, FILL: 0, END: 2 },
 				Orientation: { VERTICAL: 1 },
 				ContentFit: { COVER: 2 },
 				Overflow: { HIDDEN: 1 },
+				Justification: { CENTER: 2 },
+				Label: fake_label,
 				Window: class {},
 				Picture: "Picture",
 				Text: "Text",
 				GestureClick: "GestureClick",
 			},
 		},
-		"ags/gtk4/jsx-runtime": { jsx: make, jsxs: make },
+		"ags/gtk4/jsx-runtime": jsx,
 		"$lib/time": { idle: immediate_idle },
+		"gi://Pango": {
+			default: {
+				SCALE: 1024,
+				Weight: { MEDIUM: 500 },
+				FontDescription: class {
+					set_family() {}
+					set_size() {}
+					set_weight() {}
+				},
+			},
+		},
+		"$lib/gtk": {
+			parse_font: () => ({ family: "Sans", size: 11 }),
+			held: (state, mask) => (state & mask) !== 0,
+		},
+		"$shell/options": {
+			default: {
+				font: () => "Sans 11",
+				desktop: { iconSize: gnim.createState("small")[0] },
+			},
+			scale_factor: () => 1,
+		},
+		"../grid_geometry": { desktop_icon_metrics_of: () => metrics() },
 		"$lib/textures": {
-			hidden_drag_icon: () => "hidden",
+			decode_size: (size: number) =>
+				[32, 64, 128, 256, 512].find((step) => step >= size) ?? 512,
+			blank_texture: () => "hidden",
 			create_texture_accessor: (path, size) => () => `${path}@${size}`,
 		},
 		"./ContextMenu": {
 			desktop_context_menu: { hide: record("hide"), show: record("show") },
 		},
-		"../desktop": {
+		"../desktop_model": {
+			desktop_clipboard: clipboard,
 			desktop_interaction: {
 				selected,
 				select: (paths) => {
 					calls.push(["select", paths])
 					set_selected(paths)
 				},
-				press: record("press"),
+
 				rename: {
 					path: rename_path,
 					value: rename_value,
@@ -82,10 +123,12 @@ async function fixture(file: Record<string, unknown> = {}) {
 			open_desktop_files: record("open"),
 		},
 	}
+
 	const module = await load_module(
 		"widget/Desktop/components/Icon.tsx",
 		imports,
 	)
+
 	const desktop_file = {
 		path: "/d/notes.txt",
 		name: "notes.txt",
@@ -94,25 +137,22 @@ async function fixture(file: Record<string, unknown> = {}) {
 		...file,
 	}
 	let begin_drag = () => {}
-	const tree = module.DesktopIcon({
-		file: desktop_file,
-		monitor: "gdk-monitor",
-		monitor_id: make_accessor(() => "monitor:a"),
-		drag: {
-			state: drag_state,
-			attach_source: (_widget, path, on_begin) => {
-				calls.push(["attach_source", path])
-				begin_drag = on_begin
+	const view = mount(() =>
+		module.DesktopIcon({
+			file: desktop_file,
+			monitor: "gdk-monitor",
+			monitor_id: gnim.createState("monitor:a")[0],
+			drag: {
+				dragged_paths,
+				attach_source: (_widget, _path, on_begin) => {
+					begin_drag = on_begin
+				},
 			},
-		},
-		icon_metrics: metrics,
-		selected_paths,
-		dragged_paths,
-		cut_paths,
-		register_widget: record("register"),
-		unregister_widget: record("unregister"),
-	})
-	tree.props.$("root-widget")
+		}),
+	)
+	t.after(view.dispose)
+	const tree = view.tree
+
 	calls.splice(0)
 	const [click] = nodes(tree, "GestureClick")
 	const gesture = (
@@ -131,82 +171,99 @@ async function fixture(file: Record<string, unknown> = {}) {
 		selected,
 		select: set_selected,
 		set_rename_path,
-		set_drag_state,
-		set_metrics,
-		set_selected_paths,
+		set_name,
 		set_dragged_paths,
-		set_cut_paths,
+		set_metrics,
+		set_clipboard,
 		begin_drag: () => begin_drag(),
-		press: (button: number, count = 1, modifiers = 0, position?: unknown) =>
-			click.props.onPressed(gesture(button, modifiers, position), count),
-		release: (button: number) => click.props.onReleased(gesture(button)),
+		press: (button: number, count = 1, modifiers = 0, position?: unknown) => {
+			Object.assign(click, gesture(button, modifiers, position))
+			click.emit("pressed", count)
+		},
+		release: (button: number) => {
+			Object.assign(click, gesture(button))
+			click.emit("released")
+		},
 		find: (matches: (node) => boolean) => nodes(tree).filter(matches),
 	}
 }
 
-test("icon classes follow selection, drag and drag-pack membership", async () => {
-	const f = await fixture()
-	assert.equal(f.tree.props.class(), "desktop-icon")
-	f.set_selected_paths(new Set(["/d/notes.txt"]))
-	assert.equal(f.tree.props.class(), "desktop-icon selected")
-	f.set_drag_state({ paths: ["/d/notes.txt"] })
-	f.set_dragged_paths(new Set(["/d/notes.txt"]))
-	assert.equal(f.tree.props.class(), "desktop-icon selected dragging")
-	f.set_dragged_paths(new Set(["/d/notes.txt", "/d/other"]))
-	assert.equal(f.tree.props.class(), "desktop-icon selected dragging drag-pack")
-	f.set_selected_paths(new Set())
-	f.set_drag_state({ paths: [] })
-	assert.equal(f.tree.props.class(), "desktop-icon drag-pack")
+test("icon classes follow selection, drag and drag-pack membership", async (t) => {
+	const fixture = await icon_fixture(t)
+	const classes = () => new Set(fixture.tree.cssClasses)
+	assert.deepEqual(classes(), new Set(["desktop-icon"]))
+
+	fixture.select(["/d/notes.txt"])
+	assert.deepEqual(classes(), new Set(["desktop-icon", "selected"]))
+
+	fixture.set_dragged_paths(new Set(["/d/notes.txt"]))
+	assert.deepEqual(classes(), new Set(["desktop-icon", "selected", "dragging"]))
+
+	fixture.set_dragged_paths(new Set(["/d/notes.txt", "/d/other"]))
+	assert.deepEqual(
+		classes(),
+		new Set(["desktop-icon", "selected", "dragging", "drag-pack"]),
+	)
+
+	fixture.select([])
+	fixture.set_dragged_paths(new Set())
+	assert.deepEqual(classes(), new Set(["desktop-icon"]))
 })
 
-test("primary clicks select, toggle with Ctrl, defer inside a group and open on double click", async () => {
-	const f = await fixture()
-	f.press(primary)
-	f.release(primary)
-	assert.deepEqual(f.calls.splice(0), [
-		["press", "/d/notes.txt"],
+test("primary clicks select, toggle with Ctrl, defer inside a group and open on double click", async (t) => {
+	const fixture = await icon_fixture(t)
+	fixture.press(primary)
+	fixture.release(primary)
+	assert.deepEqual(fixture.calls.splice(0), [
 		["hide"],
 		["select", ["/d/notes.txt"]],
-		["press", null],
 	])
-	f.press(primary, 1, control)
-	assert.deepEqual(f.selected.peek(), [])
-	f.press(primary, 1, control)
-	assert.deepEqual(f.selected.peek(), ["/d/notes.txt"])
-	f.select(["/d/other", "/d/notes.txt"])
-	f.calls.splice(0)
-	f.press(primary)
-	assert.deepEqual(f.calls.splice(0), [["press", "/d/notes.txt"], ["hide"]])
-	f.release(primary)
-	assert.deepEqual(f.calls.splice(0), [
-		["select", ["/d/notes.txt"]],
-		["press", null],
-	])
-	f.select(["/d/other", "/d/notes.txt"])
-	f.calls.splice(0)
-	f.press(primary)
-	f.begin_drag()
-	f.release(primary)
-	assert.deepEqual(f.calls.splice(0), [
-		["press", "/d/notes.txt"],
-		["hide"],
-		["press", null],
-	])
-	f.select(["/d/other", "/d/notes.txt"])
-	f.press(primary)
-	f.release(primary)
-	assert.deepEqual(f.selected.peek(), ["/d/notes.txt"])
-	f.select(["/d/other"])
-	f.press(primary, 2)
-	assert.deepEqual(f.calls.splice(0).at(-1), ["open", ["/d/notes.txt"]])
-	f.release(secondary)
-	assert.deepEqual(f.calls, [])
+
+	fixture.press(primary, 1, control)
+	assert.deepEqual(fixture.selected.peek(), ["/d/notes.txt"])
+	fixture.release(primary)
+	assert.deepEqual(fixture.selected.peek(), [])
+
+	fixture.press(primary, 1, control)
+	assert.deepEqual(fixture.selected.peek(), ["/d/notes.txt"])
+
+	fixture.select(["/d/other", "/d/notes.txt"])
+	fixture.calls.splice(0)
+	fixture.press(primary)
+	assert.deepEqual(fixture.calls.splice(0), [["hide"]])
+	fixture.release(primary)
+	assert.deepEqual(fixture.calls.splice(0), [["select", ["/d/notes.txt"]]])
+
+	fixture.select(["/d/other", "/d/notes.txt"])
+	fixture.calls.splice(0)
+	fixture.press(primary)
+	fixture.begin_drag()
+	fixture.release(primary)
+	assert.deepEqual(fixture.calls.splice(0), [["hide"]])
+
+	fixture.select(["/d/other", "/d/notes.txt"])
+	fixture.press(primary)
+	fixture.release(primary)
+	assert.deepEqual(fixture.selected.peek(), ["/d/notes.txt"])
+
+	fixture.select(["/d/other", "/d/notes.txt"])
+	fixture.press(primary, 1, control)
+	fixture.begin_drag()
+	fixture.release(primary)
+	assert.deepEqual(fixture.selected.peek(), ["/d/other", "/d/notes.txt"])
+
+	fixture.select(["/d/other"])
+	fixture.press(primary, 2)
+	assert.deepEqual(fixture.calls.splice(0).at(-1), ["open", ["/d/notes.txt"]])
+
+	fixture.release(secondary)
+	assert.deepEqual(fixture.calls, [])
 })
 
-test("secondary clicks keep a group selection and open the menu at the event point", async () => {
-	const f = await fixture()
-	f.press(secondary, 1, shift)
-	assert.deepEqual(f.calls.splice(0), [
+test("secondary clicks keep a group selection and open the menu at the event point", async (t) => {
+	const fixture = await icon_fixture(t)
+	fixture.press(secondary, 1, shift)
+	assert.deepEqual(fixture.calls.splice(0), [
 		["select", ["/d/notes.txt"]],
 		[
 			"show",
@@ -219,12 +276,13 @@ test("secondary clicks keep a group selection and open the menu at the event poi
 			},
 		],
 	])
-	f.select(["/d/a", "/d/notes.txt"])
-	f.calls.splice(0)
-	f.press(secondary, 2)
-	f.press(secondary, 1, 0, [false, 1, 1])
-	f.press(secondary, 1, 0, null)
-	assert.deepEqual(f.calls.splice(0), [
+
+	fixture.select(["/d/a", "/d/notes.txt"])
+	fixture.calls.splice(0)
+	fixture.press(secondary, 2)
+	fixture.press(secondary, 1, 0, [false, 1, 1])
+	fixture.press(secondary, 1, 0, null)
+	assert.deepEqual(fixture.calls.splice(0), [
 		[
 			"show",
 			{
@@ -236,57 +294,74 @@ test("secondary clicks keep a group selection and open the menu at the event poi
 			},
 		],
 	])
-	f.press(2)
-	assert.deepEqual(f.calls, [])
+
+	fixture.press(2)
+	assert.deepEqual(fixture.calls, [])
 })
 
-test("pressing commits another icon's rename and ignores presses on the icon being renamed", async () => {
-	const f = await fixture()
-	f.set_rename_path("/d/notes.txt")
-	f.press(primary)
-	assert.deepEqual(f.calls.splice(0), [])
-	f.set_rename_path("/d/other")
-	f.press(primary)
-	assert.deepEqual(f.calls.splice(0, 2), [
-		["rename.commit"],
-		["press", "/d/notes.txt"],
-	])
+test("pressing commits another icon's rename and ignores presses on the icon being renamed", async (t) => {
+	const fixture = await icon_fixture(t)
+	fixture.set_rename_path("/d/notes.txt")
+	fixture.press(primary)
+	assert.deepEqual(fixture.calls.splice(0), [])
+
+	fixture.set_rename_path("/d/other")
+	fixture.press(primary)
+	assert.deepEqual(fixture.calls.splice(0, 2), [["rename.commit"], ["hide"]])
 })
 
-test("labels truncate to the icon size and show the full name as tooltip", async () => {
-	const f = await fixture({
+test("labels take two lines, keep the file type and offer the full name", async (t) => {
+	const fixture = await icon_fixture(t, {
 		name: "a-very-long-name.txt",
-		display_name: "Ünïcödé long label",
+		display_name: "quarterly_report_with_every_appendix.pdf",
 	})
-	const [label] = f.find(
-		(node) => node.type === "box" && node.props.class === "desktop-icon-label",
-	)
-	const [text] = f.find((node) => node.type === "Text")
-	assert.equal(text.props.text(), "Ünïcödé…")
-	assert.equal(label.props.tooltipText(), "Ünïcödé long label")
-	assert.equal(text.props.widthChars(), 8)
-	f.set_metrics({ icon_px: 56, cell_px: 100, label_chars: 19 })
-	assert.equal(text.props.text(), "Ünïcödé long label")
-	assert.equal(label.props.tooltipText(), "")
-	f.set_metrics({ icon_px: 56, cell_px: 100, label_chars: 2 })
-	assert.equal(text.props.widthChars(), 4)
-	assert.equal(text.props.text(), "Ünï…")
-	f.set_rename_path("/d/notes.txt")
-	assert.equal(text.props.text(), "renamed")
+	const [label] = fixture.find((node) => node.type === "label")
+	const [editor] = fixture.find((node) => node.type === "Text")
+	assert.equal(label.label, "quarterly_\nrepo…x.pdf")
+	assert.equal(label.tooltipText, "quarterly_report_with_every_appendix.pdf")
+	assert.equal(label.visible, true)
+	assert.equal(editor.visible, false)
+
+	fixture.set_metrics({ icon_px: 56, cell_px: 276 })
+	assert.equal(label.label, "quarterly_report_with_every_\nappendix.pdf")
+	assert.equal(label.tooltipText, "")
+
+	fixture.set_rename_path("/d/notes.txt")
+	assert.equal(label.visible, false)
+	assert.equal(editor.visible, true)
+	assert.equal(editor.text, "renamed")
 })
 
-test("image and themed icons, cut state and launcher emblem", async () => {
-	const image = await fixture({ path: "/d/photo.JPG", name: "photo.JPG" })
+test("image and themed icons, cut state and launcher emblem", async (t) => {
+	const image = await icon_fixture(t, {
+		path: "/d/photo.JPG",
+		name: "photo.JPG",
+	})
 	const [picture] = image.find((node) => node.type === "Picture")
 	const [themed, emblem] = image.find((node) => node.type === "image")
-	assert.equal(picture.props.paintable(), "/d/photo.JPG@64")
-	assert.equal(picture.props.visible(), true)
-	assert.equal(themed.props.visible(), false)
-	image.set_cut_paths(new Set(["/d/photo.JPG"]))
-	assert.equal(picture.props.paintable(), "hidden")
-	assert.equal(themed.props.iconName(), "edit-cut")
-	assert.equal(emblem.props.visible(), false)
-	const launcher = await fixture({
+	const visual = image.find((node) =>
+		node.cssClasses?.includes("desktop-icon-visual"),
+	)[0]
+	assert.equal(picture.get_parent()?.get_parent(), visual)
+	assert.equal(emblem.get_parent(), visual)
+	assert.deepEqual(visual.overlays, [emblem])
+	assert.equal(picture.paintable, "/d/photo.JPG@64")
+	assert.equal(picture.visible, true)
+	assert.equal(themed.visible, false)
+
+	image.set_clipboard({ operation: "copy", paths: ["/d/photo.JPG"] })
+	assert.equal(picture.paintable, "/d/photo.JPG@64")
+	image.set_clipboard({ operation: "cut", paths: [] })
+	assert.equal(picture.paintable, "/d/photo.JPG@64")
+	image.set_clipboard({ operation: "cut", paths: ["/d/photo.JPG"] })
+	assert.equal(picture.paintable, "hidden")
+	assert.equal(themed.iconName, "edit-cut")
+	assert.equal(emblem.visible, false)
+	image.set_clipboard(null)
+	assert.equal(picture.paintable, "/d/photo.JPG@64")
+	assert.equal(themed.iconName, "text-x-generic")
+
+	const launcher = await icon_fixture(t, {
 		path: "/d/tool.Desktop",
 		icon_file: "/icons/tool.png",
 	})
@@ -294,18 +369,50 @@ test("image and themed icons, cut state and launcher emblem", async () => {
 	const [launcher_icon, launcher_emblem] = launcher.find(
 		(node) => node.type === "image",
 	)
-	assert.equal(launcher_picture.props.paintable(), "/icons/tool.png@64")
-	assert.equal(launcher_emblem.props.visible(), true)
-	assert.equal(launcher_emblem.props.iconName, icons.default.ui.link)
-	assert.equal(launcher_emblem.props.pixelSize(), 12)
-	launcher.set_cut_paths(new Set(["/d/tool.Desktop"]))
-	assert.equal(launcher_emblem.props.visible(), false)
-	const plain = await fixture()
+	const launcher_visual = launcher.find((node) =>
+		node.cssClasses?.includes("desktop-icon-visual"),
+	)[0]
+	assert.deepEqual(launcher_visual.overlays, [launcher_emblem])
+	assert.equal(launcher_picture.paintable, "/icons/tool.png@64")
+	assert.equal(launcher_emblem.visible, true)
+	assert.equal(launcher_emblem.iconName, icons.default.ui.link)
+	assert.equal(launcher_emblem.pixelSize, 12)
+
+	launcher.set_clipboard({ operation: "cut", paths: ["/d/tool.Desktop"] })
+	assert.equal(launcher_emblem.visible, false)
+
+	const plain = await icon_fixture(t)
 	const [plain_icon] = plain.find((node) => node.type === "image")
-	assert.equal(plain_icon.props.iconName(), "text-x-generic")
+	assert.equal(plain_icon.iconName, "text-x-generic")
 	assert.equal(
-		plain.find((node) => node.type === "Picture")[0].props.paintable(),
+		plain.find((node) => node.type === "Picture")[0].paintable,
 		"hidden",
 	)
-	assert.equal(launcher_icon.props.iconName(), "edit-cut")
+	assert.equal(launcher_icon.iconName, "edit-cut")
+})
+
+test("rename selects Unicode characters before the extension", async (t) => {
+	const fixture = await icon_fixture(t)
+	fixture.set_name("🚀x.txt")
+	fixture.set_rename_path("/d/notes.txt")
+	const [text] = fixture.find((node) => node.type === "Text")
+	let end = 0
+	text.props.onNotifyEditable({
+		editable: true,
+		has_focus: true,
+		grab_focus() {},
+		get_text: () => "🚀x.txt",
+		select_region(_start, n) {
+			end = n
+		},
+	})
+	assert.equal(end, 2)
+})
+
+test("a themed image name alone does not trigger a preview", async (t) => {
+	const fixture = await icon_fixture(t, { icon: "image-viewer" })
+	assert.equal(
+		fixture.find((node) => node.type === "Picture")[0].paintable,
+		"hidden",
+	)
 })

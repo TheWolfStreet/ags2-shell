@@ -6,6 +6,6 @@ window#state-display box.state-display {
 
 	image {
 		padding: var(--popover-padding);
-		color: color-mix(in srgb, var(--fg) 90%, transparent);
+		color: fg-alpha(90%);
 	}
 }

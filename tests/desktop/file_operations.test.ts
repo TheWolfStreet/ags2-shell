@@ -1,14 +1,21 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+
 import { load_module } from "../load_module.ts"
-import * as result_module from "../../lib/result.ts"
+import { gio_uri_path, tick } from "../helpers.ts"
 
 type transfer_hook = (source: string, target: string) => void
+
 type info_override = {
+	display_name?: string
+	id?: string
+	mode?: number
+	usec?: number
 	content_type?: string | null
 	icon_names?: string[]
 	modified?: number
 }
+
 type launcher_spec = {
 	icon_names: string[] | null
 	icon_value: string | null
@@ -17,11 +24,16 @@ type launcher_spec = {
 } | null
 
 const files = new Map<string, string | undefined>()
+const modes = new Map<string, number>()
+const mode_writes: { path: string; mode: number }[] = []
 const attributes = new Map<string, Record<string, string | boolean>>()
 const infos = new Map<string, info_override>()
 const launchers = new Map<string, launcher_spec>()
 let before_copy: transfer_hook | null = null
 let before_move: transfer_hook | null = null
+let pending_creates: Array<() => void> | null = null
+let existence_probes = 0
+
 const outcomes = {
 	finish: true,
 	close_directory: true,
@@ -34,72 +46,126 @@ const outcomes = {
 	display: true,
 	set_content: true as boolean | "throw",
 }
+
 let clipboard_stream: unknown = null
 let clipboard_mime = "text/uri-list"
 const clipboard_contents: unknown[] = []
-const timeouts: { ms: number; cancelled: boolean }[] = []
+const timeouts: { ms: number; callback: () => void; cancelled: boolean }[] = []
 const launched: string[] = []
+
+async function wait_for_competing_creates() {
+	if (!pending_creates) return
+
+	await new Promise<void>((resolve) => {
+		pending_creates!.push(resolve)
+		if (pending_creates!.length !== 4) return
+
+		const release = pending_creates!
+		pending_creates = null
+		for (const ready of release) ready()
+	})
+}
 
 class io_error extends Error {
 	declare code: string
+
 	constructor(code: string) {
 		super(code)
 		this.code = code
 	}
+
 	matches(_domain, code) {
 		return this.code === code
 	}
 }
 
+class ThemedIcon {
+	names: string[]
+
+	constructor(names: string[]) {
+		this.names = names
+	}
+
+	get_names() {
+		return this.names
+	}
+}
+
 function file_info(path: string) {
 	const override = infos.get(path) ?? {}
+	const mode = modes.get(path) ?? override.mode
 	let content_type: string | null = "application/x-desktop"
 	if ("content_type" in override) content_type = override.content_type ?? null
 	return {
 		get_name: () => path.split("/").pop(),
 		get_file_type: () => files.get(path),
 		get_content_type: () => content_type,
-		get_modification_date_time: () =>
-			override.modified === undefined
-				? null
-				: { to_unix: () => override.modified },
+		get_display_name: () => override.display_name ?? "",
+		has_attribute: (name) => name === "unix::mode" && mode !== undefined,
+		get_attribute_uint64: () => override.modified ?? 0,
+		get_attribute_uint32: (name) =>
+			name === "unix::mode" ? mode : (override.usec ?? 0),
 		get_icon: () =>
-			override.icon_names ? { get_names: () => override.icon_names } : null,
-		get_attribute_string: (name) => attributes.get(path)?.[name] ?? null,
+			override.icon_names ? new ThemedIcon(override.icon_names) : null,
+		get_attribute_string: (name) =>
+			name === "id::file"
+				? (override.id ?? path)
+				: (attributes.get(path)?.[name] ?? null),
 		get_attribute_boolean: (name) => attributes.get(path)?.[name] === true,
 	}
 }
 
 class mock_file {
 	declare path: string
+
 	constructor(path: string) {
 		this.path = path
 	}
+
 	get_path() {
 		return this.path
 	}
+
 	get_basename() {
 		return this.path.split("/").pop()
 	}
+
 	get_parent() {
 		return new mock_file(this.path.slice(0, this.path.lastIndexOf("/")))
 	}
+
 	get_child(name) {
 		return new mock_file(`${this.path}/${name}`)
 	}
+
 	equal(other) {
 		return this.path === other.path
 	}
+
 	has_prefix(other) {
 		return this.path.startsWith(`${other.path}/`)
 	}
+
 	query_info_async() {
 		if (!files.has(this.path)) return Promise.reject(new io_error("NOT_FOUND"))
-		return Promise.resolve({ get_file_type: () => files.get(this.path) })
+		return Promise.resolve(file_info(this.path))
 	}
+
+	set_attributes_async(info, flags, _priority, _cancel, done) {
+		assert.equal(flags, gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS)
+		mode_writes.push({ path: this.path, mode: info.mode })
+		modes.set(this.path, info.mode)
+		done(this, {})
+	}
+
+	set_attributes_finish() {
+		return [true, {}]
+	}
+
 	enumerate_children_async() {
 		if (files.get(this.path) !== "directory")
 			return Promise.reject(new io_error("NOT_FOUND"))
+
 		const names = [...files.keys()].filter(
 			(path) =>
 				path.startsWith(`${this.path}/`) &&
@@ -114,32 +180,47 @@ class mock_file {
 			close_async: async () => outcomes.close_directory,
 		})
 	}
-	make_directory_async() {
+
+	async make_directory_async() {
+		await wait_for_competing_creates()
+		if (!outcomes.make_directory) return Promise.resolve(false)
 		if (files.has(this.path)) return Promise.reject(new io_error("EXISTS"))
+
 		files.set(this.path, "directory")
+		modes.set(this.path, infos.get(this.path)?.mode ?? 0o40755)
 		return Promise.resolve(true)
 	}
+
 	copy_async(target, _flags, _priority, _cancellable, _progress, callback) {
 		queueMicrotask(() => {
 			before_copy?.(this.path, target.path)
 			let error: io_error | null = null
 			if (!files.has(this.path)) error = new io_error("NOT_FOUND")
-			else if (files.has(target.path)) error = new io_error("EXISTS")
+			else if (
+				files.has(target.path) &&
+				!(_flags & gio.FileCopyFlags.OVERWRITE)
+			)
+				error = new io_error("EXISTS")
 			else files.set(target.path, files.get(this.path))
 			callback(this, { error })
 		})
 	}
+
 	copy_finish(result) {
 		if (result.error) throw result.error
 		return outcomes.finish
 	}
+
 	move_async(target, _flags, _priority, _cancellable, _progress, callback) {
 		queueMicrotask(() => {
 			before_move?.(this.path, target.path)
 			let error: io_error | null = null
 			if (!files.has(this.path)) {
 				error = new io_error("NOT_FOUND")
-			} else if (files.has(target.path)) {
+			} else if (
+				files.has(target.path) &&
+				!(_flags & gio.FileCopyFlags.OVERWRITE)
+			) {
 				error = new io_error("EXISTS")
 			} else if (files.get(this.path) === "directory") {
 				error = new io_error("WOULD_RECURSE")
@@ -150,10 +231,12 @@ class mock_file {
 			callback(this, { error })
 		})
 	}
+
 	move_finish(result) {
 		if (result.error) throw result.error
 		return true
 	}
+
 	delete_async() {
 		if (!files.has(this.path)) return Promise.reject(new io_error("NOT_FOUND"))
 		if (
@@ -161,23 +244,26 @@ class mock_file {
 			[...files.keys()].some((path) => path.startsWith(`${this.path}/`))
 		)
 			return Promise.reject(new io_error("NOT_EMPTY"))
+
 		files.delete(this.path)
 		return Promise.resolve(true)
 	}
+
 	trash_async() {
 		if (outcomes.trash) files.delete(this.path)
 		return Promise.resolve(outcomes.trash)
 	}
+
 	query_exists() {
+		existence_probes++
 		return files.has(this.path)
 	}
-	make_directory() {
+
+	async create_async(flags) {
+		assert.equal(flags, 0)
+		await wait_for_competing_creates()
 		if (files.has(this.path)) throw new io_error("EXISTS")
-		if (outcomes.make_directory) files.set(this.path, "directory")
-		return outcomes.make_directory
-	}
-	create() {
-		if (files.has(this.path)) throw new io_error("EXISTS")
+
 		files.set(this.path, "")
 		const path = this.path
 		return {
@@ -188,16 +274,20 @@ class mock_file {
 			close: () => outcomes.close_stream,
 		}
 	}
+
 	set_attribute_uint32() {
 		return true
 	}
+
 	set_attribute_string() {
 		return outcomes.trusted
 	}
+
 	delete() {
 		files.delete(this.path)
 		return true
 	}
+
 	query_info() {
 		const path = this.path
 		return {
@@ -205,12 +295,15 @@ class mock_file {
 			get_attribute_boolean: (name) => attributes.get(path)?.[name] === true,
 		}
 	}
+
 	get_uri() {
-		return `file://${this.path}`
+		return `file://${this.path.split("/").map(encodeURIComponent).join("/")}`
 	}
+
 	move(target) {
 		if (files.has(target.path)) throw new io_error("EXISTS")
 		if (!outcomes.finish) return false
+
 		files.set(target.path, files.get(this.path))
 		files.delete(this.path)
 		return true
@@ -220,45 +313,73 @@ class mock_file {
 const gio = {
 	File: {
 		new_for_path: (path) => new mock_file(path),
-		new_for_uri: (uri) => {
-			const url = new URL(uri)
-			return new mock_file(url.host ? "" : decodeURIComponent(url.pathname))
-		},
+		new_for_uri: (uri) =>
+			uri.startsWith("trash:")
+				? new mock_file(uri)
+				: { get_path: () => gio_uri_path(uri) },
 	},
-	FileCopyFlags: { NONE: 0, NOFOLLOW_SYMLINKS: 1 },
+	FileCopyFlags: { NONE: 0, OVERWRITE: 1, NOFOLLOW_SYMLINKS: 4 },
 	FileCreateFlags: { NONE: 0 },
 	Cancellable: class {
-		cancel() {}
+		cancelled = false
+		on_cancel?: () => void
+
+		cancel() {
+			this.cancelled = true
+			this.on_cancel?.()
+		}
 	},
-	app_info_launch_default_for_uri: (uri) => {
+	ThemedIcon,
+	app_info_launch_default_for_uri_async: (uri, _ctx, _cancel, done) => {
 		launched.push(uri)
-		return outcomes.launch
+		done(null, {})
 	},
+	app_info_launch_default_for_uri_finish: () => outcomes.launch,
 	FileQueryInfoFlags: { NONE: 0, NOFOLLOW_SYMLINKS: 1 },
 	FileType: { DIRECTORY: "directory" },
+	FileInfo: class {
+		mode = 0
+
+		set_attribute_uint32(name, value) {
+			assert.equal(name, "unix::mode")
+			this.mode = value
+		}
+	},
 	IOErrorEnum: { EXISTS: "EXISTS", WOULD_RECURSE: "WOULD_RECURSE" },
 	io_error_quark: () => "gio",
 	content_type_get_icon: (type) => {
 		if (type === "broken/type") throw new io_error("FAILED")
-		return { get_names: () => [type.replace("/", "-")] }
+		return new ThemedIcon([type.replace("/", "-")])
 	},
 	content_type_guess: (path) => [path.endsWith(".png") ? "image/png" : null],
 }
+
 class key_file {
-	declare lines: string[]
-	constructor() {
-		this.lines = ["[Desktop Entry]"]
+	groups = new Map<string, Map<string, string>>()
+
+	set_string(group, key, value) {
+		if (!this.groups.has(group)) this.groups.set(group, new Map())
+		const escaped = value
+			.replaceAll("\\", "\\\\")
+			.replaceAll("\n", "\\n")
+			.replace(/^ /, "\\s")
+		this.groups.get(group)!.set(key, escaped)
 	}
-	set_string(_group, key, value) {
-		this.lines.push(`${key}=${value}`)
+
+	set_boolean(group, key, value) {
+		this.set_string(group, key, String(value))
 	}
-	set_boolean(_group, key, value) {
-		this.lines.push(`${key}=${value}`)
-	}
+
 	to_data() {
-		return [this.lines.join("\n"), 0]
+		const lines: string[] = []
+		for (const [group, keys] of this.groups) {
+			lines.push(`[${group}]`)
+			for (const [key, value] of keys) lines.push(`${key}=${value}`)
+		}
+		return [`${lines.join("\n")}\n`, 0]
 	}
 }
+
 const glib = {
 	Error: io_error,
 	KeyFile: key_file,
@@ -268,6 +389,7 @@ const glib = {
 	get_home_dir: () => "/home/test",
 	path_is_absolute: (path) => path.startsWith("/"),
 }
+
 const default_launcher: launcher_spec = {
 	icon_names: ["application-pdf"],
 	icon_value: null,
@@ -279,9 +401,13 @@ const clipboard = {
 	get_formats: () => ({
 		contain_mime_type: (mime) => mime === clipboard_mime,
 	}),
-	read_async: async () => [clipboard_stream, clipboard_mime],
+	read_async: async (_formats, _priority, _cancellable) => [
+		clipboard_stream,
+		clipboard_mime,
+	],
 	set_content: (content) => {
 		if (outcomes.set_content === "throw") throw new io_error("FAILED")
+
 		clipboard_contents.push(content)
 		return outcomes.set_content
 	},
@@ -299,7 +425,7 @@ const imports = {
 					if (!spec) return null
 					return {
 						get_icon: () =>
-							spec.icon_names ? { get_names: () => spec.icon_names } : null,
+							spec.icon_names ? new ThemedIcon(spec.icon_names) : null,
 						get_string: () => spec.icon_value,
 						get_display_name: () => {
 							if (spec.display_name === "throw") throw new io_error("FAILED")
@@ -336,8 +462,8 @@ const imports = {
 		},
 	},
 	"$lib/time": {
-		timeout: (ms) => {
-			const entry = { ms, cancelled: false }
+		timeout: (ms, callback) => {
+			const entry = { ms, callback, cancelled: false }
 			timeouts.push(entry)
 			return {
 				cancel: () => {
@@ -346,13 +472,14 @@ const imports = {
 			}
 		},
 	},
-	"$lib/result": result_module,
 }
+
 imports["$lib/files"] = await load_module("lib/files.ts", imports)
+
 const {
 	transfer_desktop_files,
 	rename_file,
-	delete_desktop_files,
+	remove_desktop_entries,
 	create_desktop_folder,
 	create_desktop_text_file,
 	create_desktop_launcher,
@@ -371,6 +498,8 @@ const {
 )) as typeof import("../../widget/Desktop/file_operations.ts")
 
 function reset() {
+	modes.clear()
+	mode_writes.length = 0
 	files.clear()
 	attributes.clear()
 	infos.clear()
@@ -378,6 +507,9 @@ function reset() {
 	clipboard_contents.length = 0
 	timeouts.length = 0
 	clipboard_mime = "text/uri-list"
+	pending_creates = null
+	existence_probes = 0
+
 	files.set("/home/test/Desktop", "directory")
 	before_copy = null
 	before_move = null
@@ -398,6 +530,142 @@ function error_chain(result): string[] {
 		messages.push(error.message)
 	return messages
 }
+
+function launcher_keys(path: string) {
+	const lines = String(files.get(path)).trimEnd().split("\n")
+	assert.equal(lines.shift(), "[Desktop Entry]")
+	return Object.fromEntries(
+		lines.map((line) => {
+			const equal = line.indexOf("=")
+			return [line.slice(0, equal), line.slice(equal + 1)]
+		}),
+	)
+}
+
+test("recursive transfers reject a Desktop alias before creating its child", async () => {
+	for (const operation of ["copy", "move"] as const) {
+		reset()
+		files.set("/alias", "directory")
+		infos.set("/alias", { id: "/home/test/Desktop" })
+		const transfer = await transfer_desktop_files({
+			paths: ["/alias"],
+			operation,
+		})
+		assert.match(failure_message(transfer), /into itself/)
+		assert.equal(files.has("/home/test/Desktop/alias"), false)
+	}
+})
+
+test("recursive transfers restrict new directories before restoring source permissions", async () => {
+	for (const operation of ["copy", "move"] as const) {
+		reset()
+		files.set("/restricted", "directory")
+		infos.set("/restricted", { mode: 0o40750 })
+		files.set("/restricted/item", "file")
+		before_copy = before_move = (source) => {
+			if (source.endsWith("/item")) {
+				assert.equal(modes.get("/home/test/Desktop/restricted"), 0o700)
+				assert.equal(modes.has("/restricted"), false)
+			}
+		}
+		const transfer = await transfer_desktop_files({
+			paths: ["/restricted"],
+			operation,
+		})
+		assert.deepEqual(transfer.failures, [])
+		assert.deepEqual(mode_writes, [
+			{ path: "/home/test/Desktop/restricted", mode: 0o700 },
+			{ path: "/home/test/Desktop/restricted", mode: 0o750 },
+		])
+		assert.equal(modes.get("/home/test/Desktop/restricted"), 0o750)
+		assert.equal(modes.has("/restricted"), false)
+		assert.equal(infos.get("/restricted")?.mode, 0o40750)
+	}
+})
+
+test("recursive copies and fallback moves respect each directory's creation mode", async () => {
+	for (const operation of ["copy", "move"] as const) {
+		reset()
+		const target = "/home/test/Desktop/shared"
+		for (const path of ["/shared", "/shared/nested"]) {
+			files.set(path, "directory")
+			infos.set(path, { mode: 0o40777 })
+		}
+		infos.set(`${target}/nested`, { mode: 0o40750 })
+		const transfer = await transfer_desktop_files({
+			paths: ["/shared"],
+			operation,
+		})
+		assert.deepEqual(transfer.failures, [])
+		assert.deepEqual(mode_writes, [])
+		assert.equal(modes.get(target), 0o40755)
+		assert.equal(modes.get(`${target}/nested`), 0o40750)
+	}
+})
+
+test("recursive transfers keep destination setgid throughout and ignore source special bits", async () => {
+	for (const operation of ["copy", "move"] as const) {
+		reset()
+		const target = "/home/test/Desktop/project"
+		files.set("/project", "directory")
+		files.set("/project/child", "directory")
+		files.set("/other", "directory")
+		infos.set("/project", { mode: 0o40750 })
+		infos.set("/project/child", { mode: 0o40700 })
+		infos.set("/other", { mode: 0o47777 })
+		infos.set(target, { mode: 0o42755 })
+		infos.set(`${target}/child`, { mode: 0o42755 })
+
+		const transfer = await transfer_desktop_files({
+			paths: ["/project", "/other"],
+			operation,
+		})
+		assert.deepEqual(transfer.failures, [])
+		assert.deepEqual(mode_writes, [
+			{ path: target, mode: 0o2700 },
+			{ path: `${target}/child`, mode: 0o2700 },
+			{ path: target, mode: 0o2750 },
+		])
+		assert.equal(modes.get("/home/test/Desktop/other"), 0o40755)
+	}
+})
+
+test("a directory created with its final permissions is never changed", async () => {
+	reset()
+	const target = "/home/test/Desktop/plain"
+	files.set("/plain", "directory")
+	infos.set("/plain", { mode: 0o40755 })
+	infos.set(target, { mode: 0o42755 })
+
+	const transfer = await transfer_desktop_files({
+		paths: ["/plain"],
+		operation: "copy",
+	})
+	assert.deepEqual(transfer.failures, [])
+	assert.deepEqual(mode_writes, [])
+})
+
+test("copies of read-only directory trees keep owner access at every level", async () => {
+	reset()
+	for (const path of ["/readonly", "/readonly/nested"]) {
+		files.set(path, "directory")
+		infos.set(path, { mode: 0o40555 })
+	}
+	files.set("/readonly/nested/item", "file")
+	const transfer = await transfer_desktop_files({
+		paths: ["/readonly"],
+		operation: "copy",
+	})
+	assert.deepEqual(transfer.failures, [])
+	assert.deepEqual(mode_writes, [])
+	for (const path of ["/readonly", "/readonly/nested"]) {
+		assert.equal(infos.get(path)?.mode, 0o40555)
+		assert.equal(modes.has(path), false)
+		assert.equal(modes.get(`/home/test/Desktop${path}`), 0o40755)
+		assert.equal(files.get(path), "directory")
+	}
+	assert.equal(files.get("/readonly/nested/item"), "file")
+})
 
 test("copy collision retries the actual no-clobber operation", async () => {
 	reset()
@@ -553,9 +821,8 @@ test("rename rejects path traversal without touching files", () => {
 test("permanent removal refuses files outside the Desktop", async () => {
 	reset()
 	files.set("/home/test/Downloads/item", "file")
-	const result = await delete_desktop_files({
-		paths: ["/home/test/Downloads/item"],
-		operation: "delete",
+	const result = await remove_desktop_entries(["/home/test/Downloads/item"], {
+		permanently: true,
 	})
 	assert.deepEqual(result.removed_paths, [])
 	assert.equal(result.failures.length, 1)
@@ -565,6 +832,10 @@ test("permanent removal refuses files outside the Desktop", async () => {
 test("desktop entries show their Name and Icon only when trusted and executable", async () => {
 	reset()
 	files.set("/home/test/Desktop/untrusted.desktop", "file")
+	files.set("/home/test/Desktop/executable-untrusted.desktop", "file")
+	attributes.set("/home/test/Desktop/executable-untrusted.desktop", {
+		"access::can-execute": true,
+	})
 	files.set("/home/test/Desktop/not-executable.desktop", "file")
 	files.set("/home/test/Desktop/trusted.desktop", "file")
 	attributes.set("/home/test/Desktop/not-executable.desktop", {
@@ -575,10 +846,15 @@ test("desktop entries show their Name and Icon only when trusted and executable"
 		"metadata::trusted": "true",
 		"access::can-execute": true,
 	})
+
 	const result = await load_desktop_files()
-	assert.ok(result.ok)
+	assert.equal(result.ok, true)
 	const by_name = new Map(result.value.map((file) => [file.name, file]))
-	for (const name of ["untrusted.desktop", "not-executable.desktop"]) {
+	for (const name of [
+		"untrusted.desktop",
+		"executable-untrusted.desktop",
+		"not-executable.desktop",
+	]) {
 		assert.equal(by_name.get(name)?.display_name, undefined)
 		assert.equal(by_name.get(name)?.icon, "application-x-desktop")
 	}
@@ -590,11 +866,48 @@ test("file URI parsing rejects nonlocal and non-file URI payloads", () => {
 	assert.deepEqual(
 		paths_from_uris([
 			"file:///home/test/a%20b",
+			"file://LOCALHOST/home/test/local",
+			"mailto:/home/test/not-a-file",
 			"https://example.org/item",
+			"file:///bad%xx",
+			"file:///bad%C3%28",
 			"file://remote/share",
+			"file://localhost.example.org/share",
 		]),
-		["/home/test/a b"],
+		["/home/test/a b", "/home/test/local"],
 	)
+})
+
+test("files dragged out of the trash get their original name back", async () => {
+	reset()
+	const uri = "trash:///report.2.txt"
+	assert.deepEqual(uri_list_paths(`${uri}\r\n`), [uri])
+
+	files.set(uri, "file")
+	infos.set(uri, { display_name: "report.txt" })
+	const transfer = await transfer_desktop_files({
+		paths: [uri],
+		operation: "move",
+	})
+	assert.deepEqual(transfer, {
+		created_paths: ["/home/test/Desktop/report.txt"],
+		failures: [],
+	})
+	assert.equal(files.has(uri), false)
+})
+
+test("Desktop path falls back to the home directory when no special directory exists", async () => {
+	const fallback = await load_module("widget/Desktop/file_operations.ts", {
+		...imports,
+		"gi://GLib": {
+			default: {
+				...glib,
+				get_user_special_dir: () => null,
+				get_home_dir: () => "/fallback",
+			},
+		},
+	})
+	assert.equal(fallback.desktop_path, "/fallback/Desktop")
 })
 
 test("file URI streams are bounded and closed even on rejection", async () => {
@@ -634,6 +947,7 @@ test("transfer rejects unusable sources and skips moving a desktop item onto its
 			"Error: Cannot transfer a directory into itself",
 		],
 	)
+
 	const skipped = await transfer_desktop_files({
 		paths: ["/home/test/Desktop/here.txt"],
 		operation: "move",
@@ -677,9 +991,8 @@ test("permanent removal deletes desktop directories recursively and trash report
 	files.set("/home/test/Desktop/folder", "directory")
 	files.set("/home/test/Desktop/folder/sub", "directory")
 	files.set("/home/test/Desktop/folder/sub/inside", "file")
-	const deleted = await delete_desktop_files({
-		paths: ["/home/test/Desktop/folder"],
-		operation: "delete",
+	const deleted = await remove_desktop_entries(["/home/test/Desktop/folder"], {
+		permanently: true,
 	})
 	assert.deepEqual(deleted, {
 		removed_paths: ["/home/test/Desktop/folder"],
@@ -689,10 +1002,7 @@ test("permanent removal deletes desktop directories recursively and trash report
 
 	files.set("/home/test/Desktop/item", "file")
 	outcomes.trash = false
-	const trashed = await delete_desktop_files({
-		paths: ["/home/test/Desktop/item"],
-		operation: "trash",
-	})
+	const trashed = await remove_desktop_entries(["/home/test/Desktop/item"])
 	assert.deepEqual(trashed.removed_paths, [])
 	assert.equal(failure_message(trashed), "Error: Trash returned false")
 	assert.equal(files.get("/home/test/Desktop/item"), "file")
@@ -703,9 +1013,8 @@ test("a directory that fails to close stops its removal", async () => {
 	files.set("/home/test/Desktop/folder", "directory")
 	files.set("/home/test/Desktop/folder/inside", "file")
 	outcomes.close_directory = false
-	const result = await delete_desktop_files({
-		paths: ["/home/test/Desktop/folder"],
-		operation: "delete",
+	const result = await remove_desktop_entries(["/home/test/Desktop/folder"], {
+		permanently: true,
 	})
 	assert.equal(
 		failure_message(result),
@@ -753,44 +1062,48 @@ test("rename moves to a free name, keeps an unchanged name and refuses an existi
 	assert.equal(files.get("/home/test/Desktop/taken"), "rival")
 })
 
-test("new folders and text files take the next free name and fail on a false close", () => {
+test("new folders and text files take the next free name and fail on a false close", async () => {
 	reset()
 	files.set("/home/test/Desktop/New Folder", "directory")
-	assert.deepEqual(create_desktop_folder(), {
+	assert.deepEqual(await create_desktop_folder(), {
 		ok: true,
 		value: "/home/test/Desktop/New Folder 1",
 	})
-	assert.deepEqual(create_desktop_text_file(), {
+	assert.deepEqual(await create_desktop_text_file(), {
 		ok: true,
 		value: "/home/test/Desktop/New Text File.txt",
 	})
+
 	outcomes.close_stream = false
-	assert.deepEqual(error_chain(create_desktop_text_file()), [
+	assert.deepEqual(error_chain(await create_desktop_text_file()), [
 		"Failed to create desktop text file",
 		"Text file close returned false",
 	])
 })
 
-test("launcher creation validates input and removes an incomplete launcher", () => {
+test("launcher creation validates input and removes an incomplete launcher", async () => {
 	reset()
 	assert.deepEqual(
-		error_chain(create_desktop_launcher({ name: " ", command: "app" })),
+		error_chain(await create_desktop_launcher({ name: " ", command: "app" })),
 		["Failed to create desktop launcher", "Launcher name is required"],
 	)
 	assert.deepEqual(
-		error_chain(create_desktop_launcher({ name: "App", command: " " })),
+		error_chain(await create_desktop_launcher({ name: "App", command: " " })),
 		["Failed to create desktop launcher", "Launcher command is required"],
 	)
+
 	outcomes.trusted = false
 	assert.deepEqual(
-		error_chain(create_desktop_launcher({ name: "My App", command: "app" })),
+		error_chain(
+			await create_desktop_launcher({ name: "My App", command: "app" }),
+		),
 		["Failed to create desktop launcher", "Could not mark launcher as trusted"],
 	)
 	assert.equal(files.has("/home/test/Desktop/My-App.desktop"), false)
 
 	outcomes.trusted = true
 	assert.deepEqual(
-		create_desktop_launcher({ name: "My App", command: "app" }),
+		await create_desktop_launcher({ name: "My App", command: "app" }),
 		{
 			ok: true,
 			value: "/home/test/Desktop/My-App.desktop",
@@ -802,18 +1115,22 @@ test("launcher creation validates input and removes an incomplete launcher", () 
 	)
 })
 
-test("opening refuses untrusted desktop entries and reports a refusing default app", () => {
+test("opening refuses untrusted desktop entries and reports a refusing default app", async () => {
 	reset()
-	assert.deepEqual(error_chain(open_path("/home/test/Desktop/evil.desktop")), [
-		"Failed to open /home/test/Desktop/evil.desktop",
-		"Refusing to launch an untrusted desktop entry",
-	])
-	assert.deepEqual(open_path("/home/test/Desktop/a.txt"), {
+	assert.deepEqual(
+		error_chain(await open_path("/home/test/Desktop/evil.desktop")),
+		[
+			"Failed to open /home/test/Desktop/evil.desktop",
+			"Refusing to launch an untrusted desktop entry",
+		],
+	)
+	assert.deepEqual(await open_path("/home/test/Desktop/a.txt"), {
 		ok: true,
 		value: undefined,
 	})
+
 	outcomes.launch = false
-	assert.deepEqual(error_chain(open_path("/home/test/Desktop/a.txt")), [
+	assert.deepEqual(error_chain(await open_path("/home/test/Desktop/a.txt")), [
 		"Failed to open /home/test/Desktop/a.txt",
 		"Default application returned false",
 	])
@@ -839,15 +1156,14 @@ test("a failed directory read reports the close failure ahead of the read failur
 	reset()
 	files.set("/home/test/Desktop/folder", "directory")
 	outcomes.next_files = false
-	const unread = await delete_desktop_files({
-		paths: ["/home/test/Desktop/folder"],
-		operation: "delete",
+	const unread = await remove_desktop_entries(["/home/test/Desktop/folder"], {
+		permanently: true,
 	})
 	assert.equal(failure_message(unread), "Error: FAILED")
+
 	outcomes.close_directory = false
-	const unclosed = await delete_desktop_files({
-		paths: ["/home/test/Desktop/folder"],
-		operation: "delete",
+	const unclosed = await remove_desktop_entries(["/home/test/Desktop/folder"], {
+		permanently: true,
 	})
 	assert.equal(
 		failure_message(unclosed),
@@ -856,7 +1172,7 @@ test("a failed directory read reports the close failure ahead of the read failur
 	assert.equal(files.get("/home/test/Desktop/folder"), "directory")
 })
 
-test("rename and folder creation report a false result from GIO", () => {
+test("rename and folder creation report a false result from GIO", async () => {
 	reset()
 	files.set("/home/test/Desktop/item", "file")
 	outcomes.finish = false
@@ -865,19 +1181,20 @@ test("rename and folder creation report a false result from GIO", () => {
 		["Failed to rename /home/test/Desktop/item", "Rename returned false"],
 	)
 	assert.equal(files.get("/home/test/Desktop/item"), "file")
+
 	outcomes.make_directory = false
-	assert.deepEqual(error_chain(create_desktop_folder()), [
+	assert.deepEqual(error_chain(await create_desktop_folder()), [
 		"Failed to create desktop folder",
 		"Folder creation returned false",
 	])
 })
 
-test("an incomplete launcher is closed and removed, logging a refused close", (t) => {
+test("an incomplete launcher is closed and removed, logging a refused close", async (t) => {
 	reset()
 	const logged = t.mock.method(console, "error", () => {})
 	outcomes.close_stream = false
 	assert.deepEqual(
-		error_chain(create_desktop_launcher({ name: "App", command: "app" })),
+		error_chain(await create_desktop_launcher({ name: "App", command: "app" })),
 		["Failed to create desktop launcher", "Launcher close returned false"],
 	)
 	assert.equal(files.has("/home/test/Desktop/App.desktop"), false)
@@ -892,21 +1209,25 @@ test("an incomplete launcher is closed and removed, logging a refused close", (t
 	)
 })
 
-test("trusted desktop entries launch through their launcher", () => {
+test("trusted desktop entries launch through their launcher", async () => {
 	reset()
 	attributes.set("/home/test/Desktop/app.desktop", {
 		"metadata::trusted": "true",
 		"access::can-execute": true,
 	})
-	assert.deepEqual(open_path("/home/test/Desktop/app.desktop"), {
+	assert.deepEqual(await open_path("/home/test/Desktop/app.desktop"), {
 		ok: true,
 		value: undefined,
 	})
+
 	outcomes.launch = false
-	assert.deepEqual(error_chain(open_path("/home/test/Desktop/app.desktop")), [
-		"Failed to open /home/test/Desktop/app.desktop",
-		"Launcher returned false",
-	])
+	assert.deepEqual(
+		error_chain(await open_path("/home/test/Desktop/app.desktop")),
+		[
+			"Failed to open /home/test/Desktop/app.desktop",
+			"Launcher returned false",
+		],
+	)
 	assert.deepEqual(launched, ["launcher", "launcher"])
 })
 
@@ -914,6 +1235,7 @@ test("clipboard payload reads a uri list and yields nothing without a stream", a
 	reset()
 	const logged = t.mock.method(console, "error", () => {})
 	assert.equal(await read_clipboard_file_payload(), null)
+
 	let reads = 0
 	const uri_list = new TextEncoder().encode("file:///home/test/a\r\n")
 	clipboard_stream = {
@@ -926,6 +1248,7 @@ test("clipboard payload reads a uri list and yields nothing without a stream", a
 		operation: "copy",
 		paths: ["/home/test/a"],
 	})
+
 	clipboard_stream = {
 		read_bytes_async: async () => {
 			throw new io_error("FAILED")
@@ -971,8 +1294,10 @@ test("reading a URI list reports a failed close ahead of a failed read", async (
 		read_file_text(s as unknown as Parameters<typeof read_file_text>[0])
 	const both = await read(stream(true, false))
 	assert.match(String(!both.ok && both.err), /Failed to close file URI stream/)
+
 	const read_only = await read(stream(true, true))
 	assert.match(String(!read_only.ok && read_only.err), /read failed/)
+
 	const clean = await read(stream(false, true))
 	assert.deepEqual(clean, { ok: true, value: "" })
 })
@@ -985,27 +1310,30 @@ test("desktop listing sorts folders first, hides dotfiles and resolves types, ic
 	files.set("/home/test/Desktop/a.png", "file")
 	files.set("/home/test/Desktop/c.bin", "file")
 	files.set("/home/test/Desktop/d.odd", "file")
+
 	infos.set("/home/test/Desktop/b.txt", {
 		content_type: "text/plain",
 		icon_names: ["own-icon"],
 		modified: 5,
+		usec: 27,
 	})
 	infos.set("/home/test/Desktop/a.png", { content_type: "" })
 	infos.set("/home/test/Desktop/c.bin", { content_type: null })
 	infos.set("/home/test/Desktop/d.odd", { content_type: "broken/type" })
+
 	const listed = await load_desktop_files()
-	assert.ok(listed.ok)
+	assert.equal(listed.ok, true)
 	assert.deepEqual(
 		listed.value.map((file) => [
 			file.name,
 			file.content_type,
 			file.icon,
-			file.modified?.getTime(),
+			file.modified_usec,
 		]),
 		[
 			["zeta", "inode/directory", "application-x-desktop", 0],
 			["a.png", "image/png", "text-x-generic", 0],
-			["b.txt", "text/plain", "own-icon", 5000],
+			["b.txt", "text/plain", "own-icon", 5000027],
 			["c.bin", "application/octet-stream", "text-x-generic", 0],
 			["d.odd", "broken/type", "text-x-generic", 0],
 		],
@@ -1020,6 +1348,7 @@ test("trusted desktop entries resolve themed, relative and absolute icons", asyn
 		files.set(`/home/test/Desktop/${name}.desktop`, "file")
 		attributes.set(`/home/test/Desktop/${name}.desktop`, trusted)
 	}
+
 	launchers.set("/home/test/Desktop/relative.desktop", {
 		icon_names: null,
 		icon_value: "my-icon",
@@ -1033,6 +1362,7 @@ test("trusted desktop entries resolve themed, relative and absolute icons", asyn
 		name: "ignored",
 	})
 	launchers.set("/home/test/Desktop/broken.desktop", null)
+
 	files.set("/home/test/Desktop/throws.desktop", "file")
 	attributes.set("/home/test/Desktop/throws.desktop", trusted)
 	launchers.set("/home/test/Desktop/throws.desktop", {
@@ -1041,8 +1371,9 @@ test("trusted desktop entries resolve themed, relative and absolute icons", asyn
 		display_name: "throw",
 		name: "unused",
 	})
+
 	const listed = await load_desktop_files()
-	assert.ok(listed.ok)
+	assert.equal(listed.ok, true)
 	assert.deepEqual(
 		listed.value.map((file) => [
 			file.name,
@@ -1074,11 +1405,11 @@ test("a desktop scan failure carries its context", async () => {
 	])
 })
 
-test("launcher files carry every trimmed key in order and a sanitized name", () => {
+test("launcher files carry trimmed keys in the Desktop Entry group and a sanitized name", async () => {
 	reset()
 	files.set("/home/test/Desktop/My-App.desktop", "taken")
 	assert.deepEqual(
-		create_desktop_launcher({
+		await create_desktop_launcher({
 			name: " My App!.desktop ",
 			command: " run --now ",
 			comment: " says hi ",
@@ -1088,61 +1419,84 @@ test("launcher files carry every trimmed key in order and a sanitized name", () 
 		}),
 		{ ok: true, value: "/home/test/Desktop/My-App (1).desktop" },
 	)
-	assert.equal(
-		files.get("/home/test/Desktop/My-App (1).desktop"),
-		[
-			"[Desktop Entry]",
-			"Type=Application",
-			"Name=My App!.desktop",
-			"Exec=run --now",
-			"Terminal=true",
-			"StartupNotify=true",
-			"Comment=says hi",
-			"Icon=app-icon",
-			"Path=/work",
-		].join("\n"),
-	)
-	assert.deepEqual(create_desktop_launcher({ name: "!!!", command: "x" }), {
-		ok: true,
-		value: "/home/test/Desktop/launcher.desktop",
+	assert.deepEqual(launcher_keys("/home/test/Desktop/My-App (1).desktop"), {
+		Type: "Application",
+		Name: "My App!.desktop",
+		Exec: "run --now",
+		Terminal: "true",
+		StartupNotify: "true",
+		Comment: "says hi",
+		Icon: "app-icon",
+		Path: "/work",
 	})
-	assert.equal(
-		files.get("/home/test/Desktop/launcher.desktop"),
-		[
-			"[Desktop Entry]",
-			"Type=Application",
-			"Name=!!!",
-			"Exec=x",
-			"Terminal=false",
-			"StartupNotify=true",
-		].join("\n"),
+	assert.deepEqual(
+		await create_desktop_launcher({ name: "!!!", command: "x" }),
+		{
+			ok: true,
+			value: "/home/test/Desktop/launcher.desktop",
+		},
 	)
+	assert.deepEqual(launcher_keys("/home/test/Desktop/launcher.desktop"), {
+		Type: "Application",
+		Name: "!!!",
+		Exec: "x",
+		Terminal: "false",
+		StartupNotify: "true",
+	})
 })
 
-test("text files and folders count up past every taken name", () => {
+test("concurrent desktop creates claim distinct names without existence probes", async () => {
+	reset()
+	pending_creates = []
+	const [a, b, c, d] = await Promise.all([
+		create_desktop_text_file(),
+		create_desktop_text_file(),
+		create_desktop_folder(),
+		create_desktop_folder(),
+	])
+	assert.equal(existence_probes, 0)
+	assert.ok(a.ok && b.ok && c.ok && d.ok)
+	assert.deepEqual(
+		new Set([a.value, b.value]),
+		new Set([
+			"/home/test/Desktop/New Text File.txt",
+			"/home/test/Desktop/New Text File (1).txt",
+		]),
+	)
+	assert.deepEqual(
+		new Set([c.value, d.value]),
+		new Set([
+			"/home/test/Desktop/New Folder",
+			"/home/test/Desktop/New Folder 1",
+		]),
+	)
+	assert.ok([a, b, c, d].every((result) => files.has(result.value)))
+})
+
+test("text files and folders count up past every taken name", async () => {
 	reset()
 	files.set("/home/test/Desktop/New Text File.txt", "")
 	files.set("/home/test/Desktop/New Text File (1).txt", "")
 	files.set("/home/test/Desktop/New Folder", "directory")
 	files.set("/home/test/Desktop/New Folder 1", "directory")
-	assert.deepEqual(create_desktop_text_file(), {
+	assert.deepEqual(await create_desktop_text_file(), {
 		ok: true,
 		value: "/home/test/Desktop/New Text File (2).txt",
 	})
-	assert.deepEqual(create_desktop_folder(), {
+	assert.deepEqual(await create_desktop_folder(), {
 		ok: true,
 		value: "/home/test/Desktop/New Folder 2",
 	})
 })
 
-test("a desktop entry without a launcher opens with the default application", () => {
+test("a desktop entry without a launcher opens with the default application", async () => {
 	reset()
 	attributes.set("/home/test/Desktop/app.desktop", {
 		"metadata::trusted": "true",
 		"access::can-execute": true,
 	})
 	launchers.set("/home/test/Desktop/app.desktop", null)
-	assert.deepEqual(open_path("/home/test/Desktop/app.desktop"), {
+	assert.deepEqual(await open_path("/home/test/Desktop/app.desktop"), {
 		ok: true,
 		value: undefined,
 	})
@@ -1160,11 +1514,11 @@ test("file content providers offer the file list, a uri list and the gnome opera
 				{ value: { files: ["/home/test/a", "/home/test/b c"] } },
 				{
 					mime: "text/uri-list",
-					text: "file:///home/test/a\r\nfile:///home/test/b c\r\n",
+					text: "file:///home/test/a\r\nfile:///home/test/b%20c\r\n",
 				},
 				{
 					mime: "x-special/gnome-copied-files",
-					text: "cut\nfile:///home/test/a\nfile:///home/test/b c",
+					text: "cut\nfile:///home/test/a\nfile:///home/test/b%20c",
 				},
 			],
 		},
@@ -1197,7 +1551,7 @@ test("clipboard writes and clears report a missing display, throws and refusals"
 	})
 	assert.equal(clipboard_contents.length, 2)
 	assert.equal(clipboard_contents[1], null)
-	assert.deepEqual(
+	assert.equal(
 		(clipboard_contents[0] as { union: { text?: string }[] }).union[2].text,
 		"copy\nfile:///home/test/a",
 	)
@@ -1212,6 +1566,7 @@ test("clipboard writes and clears report a missing display, throws and refusals"
 	assert.deepEqual(error_chain(clear_clipboard_file_payload()), [
 		"Failed to clear desktop clipboard payload",
 	])
+
 	outcomes.set_content = "throw"
 	assert.deepEqual(
 		error_chain(
@@ -1223,6 +1578,7 @@ test("clipboard writes and clears report a missing display, throws and refusals"
 		"Failed to clear desktop clipboard payload",
 		"FAILED",
 	])
+
 	outcomes.display = false
 	assert.deepEqual(
 		error_chain(
@@ -1256,13 +1612,16 @@ test("gnome copied files carry the cut operation and empty payloads yield nothin
 		operation: "cut",
 		paths: ["/home/test/a", "/home/test/b"],
 	})
+
 	clipboard_stream = text_stream("other\r\nfile:///home/test/a")
 	assert.deepEqual(await read_clipboard_file_payload(), {
 		operation: "copy",
 		paths: ["/home/test/a"],
 	})
+
 	clipboard_stream = text_stream("cut\nhttps://example.org/a")
 	assert.equal(await read_clipboard_file_payload(), null)
+
 	clipboard_mime = "text/uri-list"
 	clipboard_stream = text_stream("# comment\n")
 	assert.equal(await read_clipboard_file_payload(), null)
@@ -1275,8 +1634,10 @@ test("gnome copied files carry the cut operation and empty payloads yield nothin
 			[30_000, true],
 		],
 	)
+
 	clipboard_mime = "image/png"
 	assert.equal(await read_clipboard_file_payload(), null)
+
 	outcomes.display = false
 	assert.equal(await read_clipboard_file_payload(), null)
 	assert.equal(timeouts.length, 4)
@@ -1302,6 +1663,45 @@ test("a failed clipboard read logs and yields nothing", async (t) => {
 	)
 })
 
+for (const stage of ["clipboard", "stream"])
+	test(`clipboard timeout cancels the pending ${stage} read`, async (t) => {
+		reset()
+		const failure = new io_error("CANCELLED")
+		const close = t.mock.fn(async () => true)
+		const hold = t.mock.fn(
+			(_request, _priority, cancellable) =>
+				new Promise<never>((_resolve, reject) => {
+					if (cancellable) cancellable.on_cancel = () => reject(failure)
+				}),
+		)
+		if (stage === "clipboard") t.mock.method(clipboard, "read_async", hold)
+		else clipboard_stream = { read_bytes_async: hold, close_async: close }
+
+		const read = read_clipboard_file_payload()
+		await tick()
+		assert.equal(hold.mock.calls.length, 1)
+		const cancellable = hold.mock.calls[0].arguments[2]
+		assert.ok(cancellable instanceof gio.Cancellable)
+		assert.equal(cancellable.cancelled, false)
+		assert.equal(close.mock.calls.length, 0)
+		assert.equal(timeouts.length, 1)
+		assert.equal(timeouts[0].cancelled, false)
+
+		const logged = t.mock.method(console, "error", () => {})
+		timeouts[0].callback()
+		assert.equal(cancellable.cancelled, true)
+		assert.equal(await read, null)
+		assert.deepEqual(logged.mock.calls[0].arguments, [
+			"desktop.clipboard: Failed to read clipboard",
+			failure,
+		])
+		assert.deepEqual(
+			close.mock.calls.map((call) => call.arguments),
+			stage === "stream" ? [[0, null]] : [],
+		)
+		assert.equal(timeouts[0].cancelled, true)
+	})
+
 test("uri lists skip comments and blank lines", () => {
 	assert.deepEqual(
 		uri_list_paths("# c\r\n file:///home/test/a \r\n\r\nfile:///home/test/b\n"),
@@ -1318,4 +1718,12 @@ test("reading text joins every chunk", async () => {
 		close_async: async () => true,
 	} as unknown as Parameters<typeof read_file_text>[0])
 	assert.deepEqual(read, { ok: true, value: "abcd" })
+})
+
+test("launcher names starting with dots produce visible files", async () => {
+	reset()
+	assert.deepEqual(
+		await create_desktop_launcher({ name: "..-Tool", command: "app" }),
+		{ ok: true, value: "/home/test/Desktop/Tool.desktop" },
+	)
 })

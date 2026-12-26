@@ -1,12 +1,13 @@
-import { Accessor, createState, FCProps, Node } from "ags"
+import { type Accessor, createState, type FCProps, type Node } from "ags"
 import { Gtk } from "ags/gtk4"
-import { execAsync } from "ags/process"
 
+import GLib from "gi://GLib"
 import Pango from "gi://Pango"
 
+import { launch_program } from "$lib/app_launch"
 import icons from "$lib/icons"
-import { attempt_async, log_error } from "$lib/result"
-import type { maybe_accessor } from "$lib/ui"
+import { err, log_error } from "$lib/result"
+import type { maybe_accessor } from "$lib/gtk"
 import { on_window_toggle } from "$lib/windowing"
 
 import options from "$shell/options"
@@ -18,8 +19,8 @@ const { EllipsizeMode } = Pango
 type menu_props = FCProps<
 	Gtk.Widget,
 	{
-		name?: string
-		iconName?: maybe_accessor<string>
+		name: string
+		icon_name?: maybe_accessor<string>
 		title?: maybe_accessor<string>
 		header_child?: Node
 		children?: Node | Node[]
@@ -30,22 +31,21 @@ type toggle_button_props = FCProps<
 	Gtk.Widget,
 	{
 		name?: string
-		iconName?: maybe_accessor<string>
+		icon_name?: maybe_accessor<string>
 		label?: maybe_accessor<string>
-		connection?: Accessor<boolean>
-		onToggle?: () => void
-		onArrow?: () => void
-		arrow?: boolean
+		active?: Accessor<boolean>
+		on_toggle?: () => void
+		on_arrow?: () => void
 	}
 >
 
 type arrow_props = FCProps<
 	Gtk.Button,
 	{
-		name?: string
-		onArrow?: () => void
+		name: string
+		on_arrow?: () => void
 		visible?: maybe_accessor<boolean>
-		tooltipText?: maybe_accessor<string>
+		tooltip_text?: maybe_accessor<string>
 	}
 >
 
@@ -62,8 +62,8 @@ export const quick_settings_submenu = {
 }
 
 export function Menu({
-	name = "",
-	iconName: icon_name,
+	name,
+	icon_name,
 	title,
 	header_child,
 	children,
@@ -109,17 +109,15 @@ export function Menu({
 
 export function ToggleButton({
 	name,
-	iconName: icon_name,
+	icon_name,
 	label,
-	connection,
-	onToggle: on_toggle,
-	onArrow: on_arrow,
-	arrow = false,
+	active,
+	on_toggle,
+	on_arrow,
 }: toggle_button_props) {
-	const base = arrow ? "toggle-button" : "simple-toggle"
+	const base = name !== undefined ? "toggle-button" : "simple-toggle"
 	const class_name =
-		connection?.as((v) => (v ? `${base} active` : base)) ?? base
-
+		active?.as((enabled) => (enabled ? `${base} active` : base)) ?? base
 	return (
 		<box class={class_name}>
 			<button
@@ -137,39 +135,33 @@ export function ToggleButton({
 					/>
 				</box>
 			</button>
-			{arrow && <Arrow name={name} visible onArrow={on_arrow} />}
+			{name !== undefined && <Arrow name={name} on_arrow={on_arrow} />}
 		</box>
 	)
 }
 
-export function Arrow({
-	name,
-	visible,
-	tooltipText: tooltip_text,
-	onArrow: on_arrow,
-}: arrow_props) {
-	const css = quick_settings_submenu.opened.as((opened) =>
-		opened === name ? "transform: rotate(90deg);" : "transform: rotate(0deg);",
+export function Arrow({ name, visible, tooltip_text, on_arrow }: arrow_props) {
+	const indicator = quick_settings_submenu.opened.as((opened) =>
+		opened === name ? "indicator open" : "indicator",
 	)
-
 	return (
 		<button
 			class="arrow"
 			visible={visible}
 			tooltipText={tooltip_text ?? ""}
 			onClicked={() => {
-				if (name) quick_settings_submenu.toggle(name)
+				quick_settings_submenu.toggle(name)
 				on_arrow?.()
 			}}
 		>
-			<image iconName={icons.ui.arrow.right} useFallback css={css} />
+			<image iconName={icons.ui.arrow.right} useFallback class={indicator} />
 		</button>
 	)
 }
 
-export function SettingsButton({ callback }: { callback: () => void }) {
+export function SettingsRow({ on_clicked }: { on_clicked: () => void }) {
 	return (
-		<button onClicked={callback} hexpand>
+		<button onClicked={on_clicked} hexpand>
 			<box class="settings horizontal">
 				<image iconName={icons.ui.settings} useFallback />
 				<label label="Settings" />
@@ -178,22 +170,17 @@ export function SettingsButton({ callback }: { callback: () => void }) {
 	)
 }
 
-export function open_gnome_settings(panel: string) {
-	void attempt_async(() =>
-		execAsync([
-			"env",
-			"XDG_CURRENT_DESKTOP=GNOME",
-			"gnome-control-center",
-			panel,
-		]),
-	).then((result) =>
-		log_error(
-			result,
-			`quicksettings.settings: Failed to open ${panel} settings`,
-		),
+export async function open_gnome_settings(panel: string) {
+	const path = GLib.find_program_in_path("gnome-control-center")
+	const launched = path
+		? await launch_program(["env", "XDG_CURRENT_DESKTOP=GNOME", path, panel])
+		: err("Could not locate gnome-control-center")
+	log_error(
+		launched,
+		`quicksettings.settings: Failed to open ${panel} settings`,
 	)
 }
 
-on_window_toggle("quicksettings", (window) => {
-	if (!window.visible) quick_settings_submenu.close()
+on_window_toggle("quicksettings", (visible) => {
+	if (!visible) quick_settings_submenu.close()
 })

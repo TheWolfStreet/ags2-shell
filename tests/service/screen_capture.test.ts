@@ -1,21 +1,21 @@
 import assert from "node:assert/strict"
-import test, { mock } from "node:test"
+import test, { type TestContext } from "node:test"
+
 import { load_module } from "../load_module.ts"
 import { noop_timer, gobject_stub } from "../helpers.ts"
 
 type fake_process = {
-	args: string[]
-	flags: number
-	communicated: boolean
 	callback?: (process: fake_process, result: object) => void
 	force_exit(): void
 	communicate_utf8_async(
 		input: string | null,
-		cancel: unknown,
-		callback: (process: fake_process, result: object) => void,
+		cancellable: unknown,
+		callback: (...args: unknown[]) => void,
 	): void
 	communicate_utf8_finish(): [boolean, string, string]
 	get_successful(): boolean
+	get_if_signaled(): boolean
+	get_exit_status(): number
 }
 
 type fake_notification = {
@@ -63,14 +63,18 @@ function fake_recorder(args: string[]): fake_recorder {
 	}
 }
 
-async function service_fixture({
-	copy_successful = true,
-	capture_error = null as Error | null,
-	finish_error = null as Error | null,
-	start_error = null as Error | null,
-	selection_successful = true,
-	recording_size = 1024,
-} = {}) {
+async function service_fixture(
+	t: TestContext,
+	{
+		copy_successful = true,
+		capture_error = null as Error | null,
+		finish_error = null as Error | null,
+		start_error = null as Error | null,
+		selection_successful = true,
+		diagnostic = "",
+		recording_size = 1024,
+	} = {},
+) {
 	let resolve_pidof
 	let hold_pidof = false
 	const processes: fake_process[] = []
@@ -82,11 +86,14 @@ async function service_fixture({
 	const deadlines = new Map<number, () => boolean>()
 	const notified: string[] = []
 	let next_deadline = 0
+	let now = 0
+	let advance: () => void
+
 	const imports = {
 		"ags/gobject": gobject_stub((name) => notified.push(name)),
-		"$lib/commands": {
+		"$lib/subprocess": {
 			communicate: (
-				await load_module("lib/commands.ts", {
+				await load_module("lib/subprocess.ts", {
 					"gi://Gio": { default: {} },
 					"gi://GLib": { default: {} },
 				})
@@ -104,7 +111,6 @@ async function service_fixture({
 		},
 		"$lib/hyprland": { hyprland: { focusedMonitor: { name: "DP-1" } } },
 		"ags/process": {
-			Process: class {},
 			subprocess: (args: string[]) => {
 				const recorder = fake_recorder(args)
 				recorders.push(recorder)
@@ -112,52 +118,60 @@ async function service_fixture({
 			},
 		},
 		"$lib/time": {
-			interval: noop_timer,
-			timeout: noop_timer,
+			interval: (_ms, fn) => {
+				advance = fn
+				return noop_timer()
+			},
 		},
 		"$lib/app": {
 			default: {
 				connect: () => 1,
-				disconnect() {},
 			},
 		},
 		"gi://GLib": {
 			default: {
-				DateTime: { new_now_local: () => ({ format: () => "time" }) },
-				uuid_string_random: () => "uuid",
-				shell_quote: (value) => `'${value}'`,
 				PRIORITY_DEFAULT: 0,
 				SOURCE_REMOVE: false,
-				timeout_add: (_priority, _ms, callback) => {
-					deadlines.set(++next_deadline, callback)
-					return next_deadline
+				timeout_add: (priority, ms, callback) => {
+					assert.equal(priority, 0)
+					assert.equal(ms, 3000)
+					const id = ++next_deadline
+					deadlines.set(id, callback)
+					return id
 				},
 				Source: {
-					remove: (id: number) => deadlines.delete(id),
+					remove: (id: number) => {
+						assert.ok(deadlines.delete(id))
+					},
 				},
+				get_monotonic_time: () => now,
+				DateTime: { new_now_local: () => ({ format: () => "time" }) },
+				uuid_string_random: () => "uuid",
 			},
 		},
 		"gi://Gio": {
 			default: {
 				SubprocessFlags: { NONE: 0, STDOUT_PIPE: 1, STDERR_PIPE: 2 },
 				Subprocess: {
-					new: (args, flags) => {
+					new: () => {
 						const process: fake_process = {
-							args,
-							flags,
-							communicated: false,
 							force_exit() {
 								this.callback?.(this, {})
 							},
-							communicate_utf8_async(_input, _cancel, callback) {
+							communicate_utf8_async(_input, _cancellable, callback) {
 								if (start_error) throw start_error
-								this.communicated = true
-								this.callback = callback
+								this.callback = () => callback(this, {})
 							},
 							communicate_utf8_finish() {
 								if (finish_error) throw finish_error
-								return [true, "10,20 30x40", ""]
+								return [true, "10,20 30x40", diagnostic] as [
+									boolean,
+									string,
+									string,
+								]
 							},
+							get_if_signaled: () => false,
+							get_exit_status: () => 1,
 							get_successful() {
 								return selection_successful
 							},
@@ -181,7 +195,7 @@ async function service_fixture({
 					: { ok: false, err: new Error("wl-copy failed") }
 			},
 		},
-		"$lib/notifications": {
+		"$lib/notification_daemon": {
 			notify: async (value) => {
 				notifications.push(value)
 				return { ok: true }
@@ -190,19 +204,25 @@ async function service_fixture({
 		},
 		"$lib/icons": { default: { fallback: { image: "image", video: "video" } } },
 	}
-	mock.method(console, "error", (message: string) => errors.push(message))
+
+	t.mock.method(console, "error", (message: string) => errors.push(message))
 	const { screen_capture } = await load_module(
 		"service/screen_capture.ts",
 		imports,
 	)
 	return {
 		service: screen_capture,
+		advance(time: number) {
+			now = time
+			advance()
+		},
 		recorders,
 		notified,
+		deadline_count: () => deadlines.size,
 		expire_deadline: () => {
 			for (const [id, callback] of [...deadlines]) {
 				deadlines.delete(id)
-				callback()
+				assert.equal(callback(), false)
 			}
 		},
 		processes,
@@ -217,10 +237,8 @@ async function service_fixture({
 	}
 }
 
-test.afterEach(() => mock.restoreAll())
-
-test("stopping recording while pidof is pending never starts slurp", async () => {
-	const fixture = await service_fixture()
+test("stopping recording while pidof is pending never starts slurp", async (t) => {
+	const fixture = await service_fixture(t)
 	fixture.hold_query()
 	const started = fixture.service.start_recording({ scope: "area" })
 	assert.equal(fixture.service.stop_recording().ok, true)
@@ -229,8 +247,8 @@ test("stopping recording while pidof is pending never starts slurp", async () =>
 	assert.equal(fixture.processes.length, 0)
 })
 
-test("shutdown while pidof is pending cancels screenshot before selection", async () => {
-	const fixture = await service_fixture()
+test("shutdown while pidof is pending cancels screenshot before selection", async (t) => {
+	const fixture = await service_fixture(t)
 	fixture.hold_query()
 	const screenshot = fixture.service.screenshot({ scope: "area" })
 	await fixture.service.shutdown()
@@ -243,12 +261,13 @@ test("shutdown while pidof is pending cancels screenshot before selection", asyn
 	)
 })
 
-test("shutdown after selector spawn cancels screenshot without grim", async () => {
-	const fixture = await service_fixture()
+test("shutdown after selector spawn cancels screenshot without grim", async (t) => {
+	const fixture = await service_fixture(t)
 	const screenshot = fixture.service.screenshot({ scope: "area" })
 	await Promise.resolve()
 	await Promise.resolve()
 	assert.equal(fixture.processes.length, 1)
+
 	await fixture.service.shutdown()
 	assert.equal((await screenshot).value, "cancelled")
 	assert.equal(
@@ -257,8 +276,8 @@ test("shutdown after selector spawn cancels screenshot without grim", async () =
 	)
 })
 
-test("shutdown after selector spawn cancels recording", async () => {
-	const fixture = await service_fixture()
+test("shutdown after selector spawn cancels recording", async (t) => {
+	const fixture = await service_fixture(t)
 	const recording = fixture.service.start_recording({ scope: "area" })
 	await Promise.resolve()
 	await Promise.resolve()
@@ -267,8 +286,8 @@ test("shutdown after selector spawn cancels recording", async () => {
 	assert.equal((await recording).value, "cancelled")
 })
 
-test("stop after selector spawn cancels recording", async () => {
-	const fixture = await service_fixture()
+test("stop after selector spawn cancels recording", async (t) => {
+	const fixture = await service_fixture(t)
 	const recording = fixture.service.start_recording({ scope: "area" })
 	await Promise.resolve()
 	await Promise.resolve()
@@ -277,23 +296,22 @@ test("stop after selector spawn cancels recording", async () => {
 	assert.equal((await recording).value, "cancelled")
 })
 
-test("completed area selection captures via native finish callback", async () => {
-	const fixture = await service_fixture()
+test("completed area selection captures via native finish callback", async (t) => {
+	const fixture = await service_fixture(t)
 	const screenshot = fixture.service.screenshot({ scope: "area" })
 	await Promise.resolve()
 	await Promise.resolve()
 	fixture.processes[0].callback!(fixture.processes[0], {})
 	assert.equal((await screenshot).value, "captured")
-	assert.equal(
+	assert.ok(
 		fixture.commands.some(
 			(args) => args[0] === "grim" && args[2] === "10,20 30x40",
 		),
-		true,
 	)
 })
 
-test("focused screenshot after shutdown is cancelled without capturing", async () => {
-	const fixture = await service_fixture()
+test("focused screenshot after shutdown is canceled without capturing", async (t) => {
+	const fixture = await service_fixture(t)
 	await fixture.service.shutdown()
 	assert.equal((await fixture.service.screenshot()).value, "cancelled")
 	assert.equal(
@@ -302,8 +320,8 @@ test("focused screenshot after shutdown is cancelled without capturing", async (
 	)
 })
 
-test("screenshot copies the saved PNG to the clipboard and shows concise notification", async () => {
-	const fixture = await service_fixture()
+test("screenshot copies the saved PNG to the clipboard and shows concise notification", async (t) => {
+	const fixture = await service_fixture(t)
 	assert.equal((await fixture.service.screenshot()).value, "captured")
 	assert.deepEqual(fixture.copies, [
 		{
@@ -318,8 +336,8 @@ test("screenshot copies the saved PNG to the clipboard and shows concise notific
 	)
 })
 
-test("failed clipboard provider exit is reported while the saved screenshot remains available", async () => {
-	const fixture = await service_fixture({ copy_successful: false })
+test("failed clipboard provider exit is reported while the saved screenshot remains available", async (t) => {
+	const fixture = await service_fixture(t, { copy_successful: false })
 	assert.equal((await fixture.service.screenshot()).value, "captured")
 	assert.deepEqual(fixture.errors, [
 		"screen_capture.screenshot: Saved screenshot but failed to copy it",
@@ -327,9 +345,9 @@ test("failed clipboard provider exit is reported while the saved screenshot rema
 	assert.equal(fixture.notifications.length, 1)
 })
 
-test("failed grim capture returns its error without copying or notifying", async () => {
+test("failed grim capture returns its error without copying or notifying", async (t) => {
 	const failure = new Error("grim exited 1")
-	const fixture = await service_fixture({ capture_error: failure })
+	const fixture = await service_fixture(t, { capture_error: failure })
 	const result = await fixture.service.screenshot()
 	assert.equal(result.ok, false)
 	assert.equal(result.err, failure)
@@ -340,9 +358,9 @@ test("failed grim capture returns its error without copying or notifying", async
 	assert.equal(fixture.notifications.length, 0)
 })
 
-test("a selection exchange that cannot start returns its error and frees the selector", async () => {
+test("a selection exchange that cannot start returns its error and frees the selector", async (t) => {
 	const failure = new Error("bad arguments")
-	const fixture = await service_fixture({ start_error: failure })
+	const fixture = await service_fixture(t, { start_error: failure })
 	const result = await fixture.service.screenshot({ scope: "area" })
 	assert.deepEqual(result, { ok: false, err: failure })
 	assert.equal(
@@ -356,8 +374,20 @@ test("a selection exchange that cannot start returns its error and frees the sel
 	assert.equal(fixture.processes.length, 2)
 })
 
-test("an unsuccessful selector cancels without capturing", async () => {
-	const fixture = await service_fixture({ selection_successful: false })
+test("a selector setup diagnostic is an error", async (t) => {
+	const fixture = await service_fixture(t, {
+		selection_successful: false,
+		diagnostic: "no display",
+	})
+	const shot = fixture.service.screenshot({ scope: "area" })
+	await Promise.resolve()
+	await Promise.resolve()
+	fixture.processes[0].callback!(fixture.processes[0], {})
+	assert.match((await shot).err.message, /no display/)
+})
+
+test("an unsuccessful selector cancels without capturing", async (t) => {
+	const fixture = await service_fixture(t, { selection_successful: false })
 	const screenshot = fixture.service.screenshot({ scope: "area" })
 	await Promise.resolve()
 	await Promise.resolve()
@@ -369,9 +399,9 @@ test("an unsuccessful selector cancels without capturing", async () => {
 	)
 })
 
-test("failed selection finish returns its error and frees the selector", async () => {
+test("failed selection finish returns its error and frees the selector", async (t) => {
 	const failure = new Error("slurp pipe broke")
-	const fixture = await service_fixture({ finish_error: failure })
+	const fixture = await service_fixture(t, { finish_error: failure })
 	const screenshot = fixture.service.screenshot({ scope: "area" })
 	await Promise.resolve()
 	await Promise.resolve()
@@ -383,6 +413,7 @@ test("failed selection finish returns its error and frees the selector", async (
 		fixture.commands.some((args) => args[0] === "grim"),
 		false,
 	)
+
 	const retry = fixture.service.screenshot({ scope: "area" })
 	await Promise.resolve()
 	await Promise.resolve()
@@ -391,8 +422,27 @@ test("failed selection finish returns its error and frees the selector", async (
 	assert.equal((await retry).ok, false)
 })
 
-test("focused recording starts once, clears the starting flag and records the output", async () => {
-	const fixture = await service_fixture()
+test("immediate shutdown cancels a focused start before launch", async (t) => {
+	const fixture = await service_fixture(t)
+	const start = fixture.service.start_recording()
+	await fixture.service.shutdown()
+	assert.equal((await start).value, "cancelled")
+	assert.equal(fixture.recorders.length, 0)
+	fixture.service.cancel_shutdown()
+	assert.equal((await fixture.service.start_recording()).value, "started")
+})
+
+test("recording time follows elapsed seconds rather than callback count", async (t) => {
+	const fixture = await service_fixture(t)
+	await fixture.service.start_recording()
+	fixture.advance(1000)
+	assert.equal(fixture.service.timer, 0)
+	fixture.advance(4200000)
+	assert.equal(fixture.service.timer, 4)
+})
+
+test("focused recording starts once, clears the starting flag and records the output", async (t) => {
+	const fixture = await service_fixture(t)
 	const started = await fixture.service.start_recording()
 	assert.equal(started.value, "started")
 	assert.equal(fixture.service.starting, false)
@@ -411,27 +461,30 @@ test("focused recording starts once, clears the starting flag and records the ou
 		"--pixel-format",
 		"yuv420p",
 	])
+
 	const again = await fixture.service.start_recording()
 	assert.equal(again.ok, false)
 	assert.equal(fixture.recorders.length, 1)
 })
 
-test("stopping interrupts the recorder once and a clean exit announces the file", async () => {
-	const fixture = await service_fixture()
+test("stopping interrupts the recorder once and a clean exit announces the file", async (t) => {
+	const fixture = await service_fixture(t)
 	await fixture.service.start_recording()
 	const recorder = fixture.recorders[0]
 	assert.equal(fixture.service.stop_recording().ok, true)
 	assert.equal(fixture.service.stop_recording().ok, true)
 	assert.deepEqual(recorder.signals, [2])
+
 	recorder.exit(0, false)
 	assert.equal(fixture.service.recording, false)
+
 	await Promise.resolve()
 	assert.equal(fixture.notifications.at(-1)?.summary, "Recording saved")
 	assert.deepEqual(fixture.errors, [])
 })
 
-test("a failed recorder exit is logged instead of announced", async () => {
-	const fixture = await service_fixture()
+test("a failed recorder exit is logged instead of announced", async (t) => {
+	const fixture = await service_fixture(t)
 	await fixture.service.start_recording()
 	fixture.service.stop_recording()
 	fixture.recorders[0].exit(1, false)
@@ -442,8 +495,20 @@ test("a failed recorder exit is logged instead of announced", async () => {
 	])
 })
 
-test("a stale recorder exit cannot end a newer recording", async () => {
-	const fixture = await service_fixture()
+test("an empty recording is not announced as a saved file", async (t) => {
+	const fixture = await service_fixture(t, { recording_size: 0 })
+	await fixture.service.start_recording()
+	fixture.service.stop_recording()
+	fixture.recorders[0].exit(0, false)
+	await Promise.resolve()
+	assert.equal(fixture.notifications.length, 0)
+	assert.deepEqual(fixture.errors, [
+		"screen_capture.recorder: Exited with status 0; output 0",
+	])
+})
+
+test("a stale recorder exit cannot end a newer recording", async (t) => {
+	const fixture = await service_fixture(t)
 	await fixture.service.start_recording()
 	const first = fixture.recorders[0]
 	first.exit(0, false)
@@ -453,20 +518,22 @@ test("a stale recorder exit cannot end a newer recording", async () => {
 	assert.equal(fixture.recorders.length, 2)
 })
 
-test("shutdown interrupts an active recorder and a clean exit resolves quietly", async () => {
-	const fixture = await service_fixture()
+test("shutdown interrupts an active recorder and a clean exit resolves quietly", async (t) => {
+	const fixture = await service_fixture(t)
 	await fixture.service.start_recording()
 	const recorder = fixture.recorders[0]
 	const stopped = fixture.service.shutdown()
 	assert.deepEqual(recorder.signals, [2])
+
 	recorder.exit(0, false)
 	assert.deepEqual(await stopped, { ok: true, value: undefined })
+	assert.equal(fixture.deadline_count(), 0)
 	assert.deepEqual(fixture.errors, [])
 	assert.equal(fixture.notifications.length, 0)
 })
 
-test("shutdown reports a recorder that exits with a failure", async () => {
-	const fixture = await service_fixture()
+test("shutdown reports a recorder that exits with a failure", async (t) => {
+	const fixture = await service_fixture(t)
 	await fixture.service.start_recording()
 	const stopped = fixture.service.shutdown()
 	fixture.recorders[0].exit(1, false)
@@ -475,22 +542,35 @@ test("shutdown reports a recorder that exits with a failure", async () => {
 	assert.match(String(result.err), /Recorder exited with status 1/)
 })
 
-test("shutdown kills a recorder that ignores the interrupt", async () => {
-	const fixture = await service_fixture()
+test("shutdown kills a recorder that ignores the interrupt", async (t) => {
+	const fixture = await service_fixture(t)
 	await fixture.service.start_recording()
 	const recorder = fixture.recorders[0]
+	const normal_handlers = recorder.handlers.size
 	const stopped = fixture.service.shutdown()
+	let settlements = 0
+	void stopped.then(() => settlements++)
+	assert.equal(recorder.handlers.size, normal_handlers + 1)
 	fixture.expire_deadline()
 	const result = await stopped
+	assert.equal(settlements, 1)
 	assert.equal(recorder.kills, 1)
 	assert.equal(result.ok, false)
 	assert.match(String(result.err), /did not exit after SIGINT/)
+	assert.equal(fixture.deadline_count(), 0)
+	assert.equal(recorder.handlers.size, normal_handlers)
+	assert.equal(fixture.notifications.length, 0)
+
 	recorder.exit(0, false)
-	assert.equal(recorder.handlers.size, 1)
+	await Promise.resolve()
+	assert.equal(recorder.kills, 1)
+	assert.equal(fixture.notifications.length, 0)
+	assert.equal(settlements, 1)
+	assert.equal(await stopped, result)
 })
 
-test("shutdown after a requested stop does not interrupt twice", async () => {
-	const fixture = await service_fixture()
+test("shutdown after a requested stop does not interrupt twice", async (t) => {
+	const fixture = await service_fixture(t)
 	await fixture.service.start_recording()
 	const recorder = fixture.recorders[0]
 	fixture.service.stop_recording()

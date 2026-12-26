@@ -1,50 +1,77 @@
+import app from "$lib/app"
+
 import {
-	Accessor,
+	type Accessor,
 	createState,
 	createBinding,
 	createComputed,
+	createMemo,
 	createRoot,
 	onCleanup,
 } from "ags"
 import { Astal, Gdk, Gtk } from "ags/gtk4"
-import app from "$lib/app"
 import { createPoll } from "ags/time"
-import { timeout } from "$lib/time"
 
 import AstalNotifd from "gi://AstalNotifd"
 import GLib from "gi://GLib"
 import Pango from "gi://Pango"
 
-import { PanelButton } from "../PanelButton"
-
+import {
+	seconds_per_day,
+	seconds_per_hour,
+	seconds_per_minute,
+	timeout,
+	unix_seconds,
+} from "$lib/time"
 import icons, { substitute_icon_name } from "$lib/icons"
-import { decode_size } from "$lib/pixels"
-import { classify_image_uri, create_texture_accessor } from "$lib/textures"
+import type { maybe_accessor } from "$lib/gtk"
+import {
+	classify_image_uri,
+	create_texture_accessor,
+	decode_size,
+} from "$lib/textures"
 import {
 	notification_action_available,
 	notification_daemon,
-} from "$lib/notifications"
-import { notification_manager } from "$service/notifications"
+} from "$lib/notification_daemon"
+
+import { notification_manager } from "$service/notification_history"
+import { capture_kinds } from "$service/screen_capture"
+
+import options, { scaled, slide_for_position } from "$shell/options"
+
+import { PanelButton } from "../PanelButton"
 import {
 	create_entry_lifecycle,
 	is_live,
 	type entry_lifecycle,
-} from "./entry_lifecycle"
+} from "./notification_lifecycle"
 
-import options, { scaled } from "$shell/options"
-import { capture_kinds } from "$service/screen_capture"
+const dismiss_step_ms = 50
+const dismiss_start_jitter_ms = 100
 
 export namespace Notifications {
-	export const pending = createBinding(notification_manager, "notifications")
+	const { START, CENTER, END } = Gtk.Align
+	const { HORIZONTAL, VERTICAL } = Gtk.Orientation
+	const { WORD_CHAR } = Pango.WrapMode
+	const { EXTERNAL, AUTOMATIC } = Gtk.PolicyType
+	const { SLIDE_DOWN, SWING_RIGHT, SWING_DOWN } = Gtk.RevealerTransitionType
+	const { EllipsizeMode } = Pango
+	const { NORMAL } = Astal.Exclusivity
+	const { TOP, BOTTOM, LEFT, RIGHT } = Astal.WindowAnchor
+	const list_limit = 50
+
+	const pending = createBinding(notification_manager, "notifications")
+	export const pending_count = createMemo(() => pending().length)
 
 	export function Button() {
 		return (
 			<PanelButton
 				target_window="datemenu"
 				class="messages"
-				visible={pending.as((v) => v.length > 0)}
-				tooltipText={pending.as(
-					(v) => `${v.length} pending notification${v.length === 1 ? "" : "s"}`,
+				visible={pending_count.as((count) => count > 0)}
+				tooltipText={pending_count.as(
+					(count) => `${count} pending notification${count === 1 ? "" : "s"}`,
 				)}
 			>
 				<image iconName={icons.notifications.message} useFallback />
@@ -74,11 +101,9 @@ export namespace Notifications {
 					propagateNaturalHeight
 				>
 					<NotificationList
-						class="notifications-stack"
-						persistent={false}
 						on_count_changed={set_popup_count}
-						transition_type={options.notifications.position.as((position) =>
-							position.startsWith("bottom") ? SLIDE_UP : SLIDE_DOWN,
+						transition_type={options.notifications.position.as(
+							slide_for_position,
 						)}
 					/>
 				</scrolledwindow>
@@ -88,24 +113,24 @@ export namespace Notifications {
 
 	export function animate_dismiss_all() {
 		const queue = notification_daemon.get_notifications().sort(newest_first)
-		const dismiss_from = (index: number) => {
+		function dismiss_from(index: number) {
 			const notification = queue[index]
 			if (is_live(notification)) notification.dismiss()
-			if (index + 1 < queue.length) timeout(50, () => dismiss_from(index + 1))
+			if (index + 1 < queue.length)
+				timeout(dismiss_step_ms, () => dismiss_from(index + 1))
 		}
-		if (queue.length) timeout(Math.random() * 100, () => dismiss_from(0))
+
+		if (queue.length)
+			timeout(Math.random() * dismiss_start_jitter_ms, () => dismiss_from(0))
 	}
 
 	const popup_width = scaled(350)
 
-	type transition_type =
-		Accessor<Gtk.RevealerTransitionType> | Gtk.RevealerTransitionType
-
 	type notification_props = {
-		entry: AstalNotifd.Notification
+		notification: AstalNotifd.Notification
 		state: entry_lifecycle
 		persistent: boolean
-		transition_type: transition_type
+		transition_type: maybe_accessor<Gtk.RevealerTransitionType>
 	}
 
 	type list_entry = {
@@ -118,8 +143,7 @@ export namespace Notifications {
 
 	type header_props = {
 		notification: AstalNotifd.Notification
-		app_icon: string
-		app_name: string
+		image_path: string | null
 		show_actions: Accessor<boolean>
 		on_dismiss: () => void
 	}
@@ -128,8 +152,15 @@ export namespace Notifications {
 		notification: AstalNotifd.Notification
 		image_path: string | null
 		persistent: boolean
-		avatar?: boolean
 	}
+
+	type preview_kind = "avatar" | "attachment" | "thumbnail"
+	const preview_sizes: Record<preview_kind, { width: number; height: number }> =
+		{
+			avatar: { width: 48, height: 48 },
+			attachment: { width: 260, height: 160 },
+			thumbnail: { width: 75, height: 75 },
+		}
 
 	type actions_props = {
 		actions: Array<{ label: string; id: string }>
@@ -171,7 +202,6 @@ export namespace Notifications {
 			lt: "<",
 			quot: '"',
 		}
-
 		return text.replace(
 			/&(#(?:[xX][\da-fA-F]+|\d+)|amp|apos|gt|lt|quot);/g,
 			(_entity, name: string) => {
@@ -205,28 +235,32 @@ export namespace Notifications {
 					(tag) => tag.match(/\balt\s*=\s*(["'])(.*?)\1/i)?.[2] ?? "",
 				)
 				.replace(/<br\s*\/?>/gi, "\n")
-				.replace(/<[^>]*>/g, ""),
+				.replace(
+					/<\/?(?:b|i|u|a|img|br|span|tt|s|small|big|sub|sup|strong|em|code|markup)(?:\s[^<>]*|\/)?>/gi,
+					"",
+				),
 		)
 	}
 
 	function time_ago(time: number) {
-		const now = GLib.DateTime.new_now_local()
-		const then = GLib.DateTime.new_from_unix_local(time)
-		if (!then) return ""
-		const diff = now.to_unix() - then.to_unix()
-		if (diff < 60) return "now"
-		if (diff < 3600) return `${Math.floor(diff / 60)}m ago`
-		if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`
-		return `${Math.floor(diff / 86400)}d ago`
+		const diff = unix_seconds() - time
+		if (diff < seconds_per_minute) return "now"
+		if (diff < seconds_per_hour)
+			return `${Math.floor(diff / seconds_per_minute)}m ago`
+		if (diff < seconds_per_day)
+			return `${Math.floor(diff / seconds_per_hour)}h ago`
+		return `${Math.floor(diff / seconds_per_day)}d ago`
 	}
 
 	function Header({
 		notification,
-		app_icon,
-		app_name,
+		image_path,
 		show_actions,
 		on_dismiss,
 	}: header_props) {
+		const app_icon = app_icon_name(notification, image_path)
+		const app_name = app_label(notification)
+
 		return (
 			<box class="header">
 				<image class="app-icon" iconName={app_icon} useFallback />
@@ -261,18 +295,13 @@ export namespace Notifications {
 		)
 	}
 
-	function preview_box(attachment: boolean, avatar: boolean) {
-		if (avatar) return { width: 48, height: 48 }
-		if (attachment) return { width: 260, height: 160 }
-		return { width: 75, height: 75 }
-	}
-
 	function fitted_size(
 		texture: Gdk.Texture | null,
 		width: number,
 		height: number,
 	) {
 		if (!texture) return { width, height }
+
 		const ratio = Math.min(
 			width / texture.get_width(),
 			height / texture.get_height(),
@@ -285,6 +314,7 @@ export namespace Notifications {
 
 	function natural_frame(texture: Gdk.Texture | null, width: number) {
 		if (!texture) return Gdk.Paintable.new_empty(width, width)
+
 		const longest = Math.max(texture.get_width(), texture.get_height())
 		return Gdk.Paintable.new_empty(
 			Math.round((texture.get_width() * width) / longest),
@@ -294,41 +324,43 @@ export namespace Notifications {
 
 	function Preview({
 		image_path,
-		attachment,
-		avatar,
+		kind,
 	}: {
 		image_path: string
-		attachment: boolean
-		avatar: boolean
+		kind: preview_kind
 	}) {
-		const box = preview_box(attachment, avatar)
+		const box = preview_sizes[kind]
 		const width = scaled(box.width)
 		const height = scaled(box.height)
+
 		const texture = create_texture_accessor(
 			image_path,
 			decode_size(Math.max(box.width, box.height) * 2),
 			"contain",
 		)
+
 		const fitted = createComputed(() =>
-			avatar
+			kind === "avatar"
 				? { width: width(), height: height() }
 				: fitted_size(texture(), width(), height()),
 		)
-		const shape = attachment ? (
-			<Gtk.Picture
-				paintable={createComputed(() => natural_frame(texture(), width()))}
-				heightRequest={fitted.as((size) => size.height)}
-				canShrink
-			/>
-		) : (
-			<box
-				widthRequest={fitted.as((size) => size.width)}
-				heightRequest={fitted.as((size) => size.height)}
-			/>
-		)
+
+		const shape =
+			kind === "attachment" ? (
+				<Gtk.Picture
+					paintable={createComputed(() => natural_frame(texture(), width()))}
+					heightRequest={fitted.as((size) => size.height)}
+					canShrink
+				/>
+			) : (
+				<box
+					widthRequest={fitted.as((size) => size.width)}
+					heightRequest={fitted.as((size) => size.height)}
+				/>
+			)
 		return (
 			<overlay
-				class={avatar ? "avatar" : "preview"}
+				class={kind === "avatar" ? "avatar" : "preview"}
 				halign={START}
 				valign={CENTER}
 				visible={texture.as((value) => value !== null)}
@@ -344,23 +376,18 @@ export namespace Notifications {
 		)
 	}
 
-	function Content({
-		notification,
-		image_path,
-		persistent,
-		avatar = false,
-	}: content_props) {
+	function Content({ notification, image_path, persistent }: content_props) {
 		const full_body = body_text(notification.body)
-		const body = persistent ? full_body : full_body.replace(/\s*\n\s*/g, " ")
-		const attachment = persistent && !avatar && !is_cached_image(image_path)
+		const body = persistent
+			? full_body
+			: full_body.replace(/\s+/g, (space) =>
+					space.includes("\n") ? " " : space,
+				)
+		const kind = classify_preview(notification, image_path, persistent)
+		const attachment = kind === "attachment"
 		const preview = image_path ? (
-			<Preview
-				image_path={image_path}
-				attachment={attachment}
-				avatar={avatar}
-			/>
+			<Preview image_path={image_path} kind={kind} />
 		) : null
-
 		return (
 			<box
 				class={`content${persistent ? " history" : ""}`}
@@ -399,8 +426,8 @@ export namespace Notifications {
 
 	function Actions({ actions, show_actions, on_action_click }: actions_props) {
 		if (actions.length === 0) return <box visible={false} />
-		const vertical = actions.length > 3
 
+		const vertical = actions.length > 3
 		return (
 			<revealer
 				revealChild={createComputed(
@@ -451,6 +478,16 @@ export namespace Notifications {
 		return notification.get_category()?.startsWith("im.") === true
 	}
 
+	function classify_preview(
+		notification: AstalNotifd.Notification,
+		image_path: string | null,
+		persistent: boolean,
+	): preview_kind {
+		if (is_avatar(notification, image_path)) return "avatar"
+		if (persistent && !is_cached_image(image_path)) return "attachment"
+		return "thumbnail"
+	}
+
 	function app_icon_name(
 		notification: AstalNotifd.Notification,
 		image_path: string | null,
@@ -489,6 +526,7 @@ export namespace Notifications {
 	) {
 		if (!persistent) return false
 		if (notification.time >= notification_manager.session_start) return false
+
 		const directory = capture_directory(notification)
 		if (!directory) return false
 		if (notification.body.startsWith(directory)) return true
@@ -503,7 +541,7 @@ export namespace Notifications {
 	}
 
 	function Notification({
-		entry: notification,
+		notification,
 		state,
 		persistent,
 		transition_type,
@@ -513,7 +551,6 @@ export namespace Notifications {
 		const actions = archived_capture(notification, persistent)
 			? []
 			: labelled_actions(notification)
-
 		return (
 			<revealer
 				revealChild={state.visible}
@@ -541,8 +578,7 @@ export namespace Notifications {
 					/>
 					<Header
 						notification={notification}
-						app_icon={app_icon_name(notification, image_path)}
-						app_name={app_label(notification)}
+						image_path={image_path}
 						show_actions={show_actions}
 						on_dismiss={state.dismiss}
 					/>
@@ -550,7 +586,6 @@ export namespace Notifications {
 						notification={notification}
 						image_path={image_path}
 						persistent={persistent}
-						avatar={is_avatar(notification, image_path)}
 					/>
 					<Actions
 						actions={actions}
@@ -562,21 +597,39 @@ export namespace Notifications {
 		)
 	}
 
-	export function NotificationList({
-		class: class_name,
-		persistent,
-		transition_type = SLIDE_DOWN,
-		on_count_changed,
-	}: {
-		class: string
-		persistent: boolean
-		transition_type?: transition_type
-		on_count_changed?: (count: number) => void
-	}) {
+	function create_list_reconciler(
+		entries: list_entry[],
+		show: (notification: AstalNotifd.Notification) => void,
+		persistent: boolean,
+	) {
+		let reconciling = false
+		return function reconcile() {
+			if (!persistent || reconciling) return
+
+			reconciling = true
+			try {
+				const desired = pending.peek()
+				const desired_ids = new Set(desired.map(({ id }) => id))
+
+				for (const entry of [...entries])
+					if (!desired_ids.has(entry.notification.id)) entry.state.close()
+				for (const notification of desired) show(notification)
+			} finally {
+				reconciling = false
+			}
+		}
+	}
+
+	function create_notification_entries(
+		container: Gtk.Box,
+		persistent: boolean,
+		create_entry: (
+			notification: AstalNotifd.Notification,
+			on_exit: (entry: list_entry) => void,
+		) => list_entry,
+		on_count_changed?: (count: number) => void,
+	) {
 		const entries: list_entry[] = []
-		const container = (
-			<box class={class_name} orientation={VERTICAL} valign={START} />
-		) as Gtk.Box
 
 		function accepts(notification: AstalNotifd.Notification) {
 			if (notification_manager.is_blacklisted(notification)) return false
@@ -595,37 +648,131 @@ export namespace Notifications {
 		function remove(entry: list_entry) {
 			const index = entries.indexOf(entry)
 			if (index < 0) return
+
 			entries.splice(index, 1)
 			entry.dispose()
-			on_count_changed?.(entries.length)
 			if (entry.next && is_live(entry.next)) show(entry.next)
 			reconcile()
+			on_count_changed?.(entries.length)
 		}
 
-		function reconcile() {
-			if (!persistent) return
-			const desired = notification_daemon
-				.get_notifications()
-				.filter(accepts)
-				.sort(newest_first)
-				.slice(0, list_limit)
-			const desired_ids = new Set(desired.map(({ id }) => id))
-			for (const entry of [...entries])
-				if (!desired_ids.has(entry.notification.id)) entry.state.close()
-			for (const notification of desired) show(notification)
+		function mount(notification: AstalNotifd.Notification) {
+			const older = entries.findIndex(
+				(entry) => entry.notification.time <= notification.time,
+			)
+			const index = older < 0 ? entries.length : older
+			const entry = create_entry(notification, remove)
+			const previous = index > 0 ? entries[index - 1].widget : null
+
+			container.insert_child_after(entry.widget, previous)
+			entries.splice(index, 0, entry)
+			on_count_changed?.(entries.length)
+			const open = entries.filter((entry) => !entry.state.is_closing())
+			if (open.length > list_limit) open[open.length - 1].state.close()
 		}
 
-		function create_entry(notification: AstalNotifd.Notification) {
+		function show(notification: AstalNotifd.Notification) {
+			const entry = entry_for(notification.id)
+			if (!accepts(notification)) {
+				if (entry) retire(entry)
+				return
+			}
+			if (!entry) {
+				mount(notification)
+				return
+			}
+			if (entry.notification === notification && !entry.state.is_closing())
+				return
+
+			entry.next = notification
+			entry.state.close()
+		}
+
+		const reconcile = create_list_reconciler(entries, show, persistent)
+		return { entries, entry_for, retire, show, reconcile }
+	}
+
+	function watch_notification_list(
+		list: ReturnType<typeof create_notification_entries>,
+		persistent: boolean,
+		on_count_changed?: (count: number) => void,
+	) {
+		const { entries, entry_for, retire, show, reconcile } = list
+
+		function show_session_popups() {
+			for (const notification of notification_daemon.get_notifications())
+				if (notification.time >= notification_manager.session_start)
+					show(notification)
+		}
+
+		const handlers = [
+			notification_daemon.connect("notified", (_daemon, id: number) => {
+				const notification = notification_daemon.get_notification(id)
+				if (notification) show(notification)
+			}),
+			notification_daemon.connect("resolved", (_daemon, id: number) => {
+				const entry = entry_for(id)
+				if (entry) retire(entry)
+				else reconcile()
+			}),
+		]
+
+		const unsubscribe_blacklist = options.notifications.blacklist.subscribe(
+			() => {
+				if (persistent) return reconcile()
+
+				for (const entry of [...entries])
+					if (notification_manager.is_blacklisted(entry.notification))
+						entry.state.close()
+			},
+		)
+
+		if (persistent) reconcile()
+		else show_session_popups()
+
+		onCleanup(() => {
+			for (const handler of handlers) notification_daemon.disconnect(handler)
+			unsubscribe_blacklist()
+
+			for (const entry of entries.splice(0)) entry.dispose()
+			on_count_changed?.(0)
+		})
+	}
+
+	export function NotificationList({
+		persistent = false,
+		transition_type = SLIDE_DOWN,
+		on_count_changed,
+	}: {
+		persistent?: boolean
+		transition_type?: maybe_accessor<Gtk.RevealerTransitionType>
+		on_count_changed?: (count: number) => void
+	}) {
+		const container = (
+			<box
+				class={
+					persistent ? "notification-list vertical" : "notifications-stack"
+				}
+				orientation={VERTICAL}
+				valign={START}
+			/>
+		) as Gtk.Box
+
+		function create_entry(
+			notification: AstalNotifd.Notification,
+			on_exit: (entry: list_entry) => void,
+		) {
 			const entry: list_entry = createRoot((dispose) => {
 				const state = create_entry_lifecycle({
 					notification,
 					persistent,
-					on_exit: () => remove(entry),
+					on_exit: () => on_exit(entry),
 				})
 				onCleanup(state.cleanup)
+
 				const widget = (
 					<Notification
-						entry={notification}
+						notification={notification}
 						state={state}
 						persistent={persistent}
 						transition_type={transition_type}
@@ -644,94 +791,13 @@ export namespace Notifications {
 			return entry
 		}
 
-		function close_overflow() {
-			const open = entries.filter((entry) => !entry.state.is_closing())
-			if (open.length > list_limit) open[open.length - 1].state.close()
-		}
-
-		function mount(notification: AstalNotifd.Notification) {
-			const older = entries.findIndex(
-				(entry) => entry.notification.time <= notification.time,
-			)
-			const index = older < 0 ? entries.length : older
-			const entry = create_entry(notification)
-			const previous = index > 0 ? entries[index - 1].widget : null
-			container.insert_child_after(entry.widget, previous)
-			entries.splice(index, 0, entry)
-			on_count_changed?.(entries.length)
-			close_overflow()
-		}
-
-		function show(notification: AstalNotifd.Notification) {
-			const entry = entry_for(notification.id)
-			if (!accepts(notification)) {
-				if (entry) retire(entry)
-				return
-			}
-			if (!entry) {
-				mount(notification)
-				return
-			}
-			if (entry.notification === notification && !entry.state.is_closing())
-				return
-			entry.next = notification
-			entry.state.close()
-		}
-
-		function show_session_popups() {
-			for (const notification of notification_daemon.get_notifications())
-				if (notification.time >= notification_manager.session_start)
-					show(notification)
-		}
-
-		const notified_handler = notification_daemon.connect(
-			"notified",
-			(_daemon, id: number) => {
-				const notification = notification_daemon.get_notification(id)
-				if (notification) show(notification)
-			},
+		const list = create_notification_entries(
+			container,
+			persistent,
+			create_entry,
+			on_count_changed,
 		)
-
-		const resolved_handler = notification_daemon.connect(
-			"resolved",
-			(_daemon, id: number) => {
-				const entry = entry_for(id)
-				if (entry) retire(entry)
-				else reconcile()
-			},
-		)
-
-		const blacklist_unsubscribe = options.notifications.blacklist.subscribe(
-			() => {
-				for (const entry of [...entries])
-					if (notification_manager.is_blacklisted(entry.notification))
-						entry.state.close()
-				reconcile()
-			},
-		)
-
-		if (persistent) reconcile()
-		else show_session_popups()
-
-		onCleanup(() => {
-			notification_daemon.disconnect(notified_handler)
-			notification_daemon.disconnect(resolved_handler)
-			blacklist_unsubscribe()
-			for (const entry of entries.splice(0)) entry.dispose()
-			on_count_changed?.(0)
-		})
-
+		watch_notification_list(list, persistent, on_count_changed)
 		return container
 	}
-
-	const { START, CENTER, END } = Gtk.Align
-	const { VERTICAL, HORIZONTAL } = Gtk.Orientation
-	const { WORD_CHAR } = Pango.WrapMode
-	const { EXTERNAL, AUTOMATIC } = Gtk.PolicyType
-	const { SLIDE_DOWN, SLIDE_UP, SWING_RIGHT, SWING_DOWN } =
-		Gtk.RevealerTransitionType
-	const { EllipsizeMode } = Pango
-	const { NORMAL } = Astal.Exclusivity
-	const { TOP, RIGHT, LEFT, BOTTOM } = Astal.WindowAnchor
-	const list_limit = 50
 }

@@ -1,33 +1,33 @@
 import assert from "node:assert/strict"
 import { spawn, spawnSync } from "node:child_process"
 import { once } from "node:events"
-import {
-	existsSync,
-	mkdtempSync,
-	mkdirSync,
-	readFileSync,
-	readdirSync,
-	rmSync,
-	writeFileSync,
-} from "node:fs"
+import { cpSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
-import { available, wait, wayland_socket } from "../helpers.ts"
-import ts from "../typescript.ts"
+
+import {
+	available,
+	wait,
+	wayland_socket,
+	schema_data_dirs,
+} from "../helpers.ts"
 
 const root = new URL("../../", import.meta.url)
+
 const sway =
 	process.env.SWAY_HEADLESS_BIN ||
 	spawnSync("which", ["sway-unwrapped"], { encoding: "utf8" }).stdout?.trim()
 
 async function stop(child) {
 	if (!child?.pid) return
+
 	try {
 		process.kill(-child.pid, "SIGTERM")
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error
 	}
+
 	if (child.exitCode === null && child.signalCode === null)
 		await Promise.race([once(child, "exit").catch(() => {}), wait(1000)])
 	try {
@@ -43,60 +43,32 @@ test(
 		timeout: 60_000,
 	},
 	async (t) => {
-		if (!sway || !available("ags") || !available("sass"))
-			return t.skip("AGS, Sass and headless Sway are required")
+		if (!sway || !available("gjs") || !available("ags") || !available("sass"))
+			return t.skip("GJS, AGS, Sass and headless Sway are required")
+
 		const dir = mkdtempSync(join(tmpdir(), "ags-notification-placement-"))
 		try {
-			const source = readFileSync(
-				new URL(
-					"../../widget/Bar/components/Notifications/index.tsx",
-					import.meta.url,
-				),
-				"utf8",
-			)
-			const ast = ts.createSourceFile(
-				"Notifications.tsx",
-				source,
-				ts.ScriptTarget.Latest,
-				true,
-				ts.ScriptKind.TSX,
-			)
-			const namespace = ast.statements.find(
-				(node) =>
-					ts.isModuleDeclaration(node) && node.name.text === "Notifications",
-			)
-			assert.ok(namespace, "production Notifications namespace must be present")
-			const lifecycle_source = readFileSync(
-				new URL(
-					"../../widget/Bar/components/Notifications/entry_lifecycle.ts",
-					import.meta.url,
-				),
-				"utf8",
-			)
-			const lifecycle_ast = ts.createSourceFile(
-				"entry_lifecycle.ts",
-				lifecycle_source,
-				ts.ScriptTarget.Latest,
-				true,
-			)
-			const lifecycle = lifecycle_ast.statements.filter(
-				ts.isFunctionDeclaration,
-			)
-			assert.ok(
-				lifecycle.some((node) => node.name?.text === "create_entry_lifecycle"),
-				"production entry lifecycle must be present",
-			)
 			const entry = join(dir, "fixture.tsx")
+			const boundary = join(dir, "boundary.ts")
+			const app_boundary = join(dir, "app.ts")
+			const icons_boundary = join(dir, "icons.ts")
+			writeFileSync(boundary, boundary_fixture)
+			writeFileSync(app_boundary, 'export { app as default } from "./boundary"')
 			writeFileSync(
-				entry,
-				fixture.replace(
-					"INJECT_PRODUCTION",
-					[
-						...lifecycle.map((node) => node.getText(lifecycle_ast)),
-						namespace.getText(ast),
-					].join("\n"),
-				),
+				icons_boundary,
+				'export { icons as default, substitute_icon_name } from "./boundary"',
 			)
+			cpSync(
+				new URL("widget/Bar/components/Notifications", root),
+				join(dir, "Notifications"),
+				{ recursive: true },
+			)
+			writeFileSync(
+				join(dir, "PanelButton.ts"),
+				"export const PanelButton = ({ children }) => children",
+			)
+			writeFileSync(entry, fixture)
+
 			const css = spawnSync(
 				"sass",
 				[
@@ -114,8 +86,10 @@ test(
 				},
 			)
 			assert.equal(css.status, 0, css.stderr)
+
 			const css_path = join(dir, "fixture.css")
 			writeFileSync(css_path, css.stdout)
+
 			const bundle_path = join(dir, "fixture")
 			const bus_config = join(dir, "dbus.conf")
 			writeFileSync(
@@ -124,6 +98,7 @@ test(
 					'<auth>EXTERNAL</auth><policy context="default"><allow send_destination="*"/>' +
 					'<allow receive_sender="*"/><allow own="*"/></policy></busconfig>',
 			)
+
 			const bundle = spawnSync(
 				"ags",
 				[
@@ -134,6 +109,18 @@ test(
 					"4",
 					"-r",
 					new URL("../../", import.meta.url).pathname,
+					...[
+						"$lib/time",
+						"$lib/textures",
+						"$lib/notification_daemon",
+						"$service/notification_history",
+						"$service/screen_capture",
+						"$shell/options",
+					].flatMap((name) => ["--alias", `${name}=${boundary}`]),
+					"--alias",
+					`$lib/app=${app_boundary}`,
+					"--alias",
+					`$lib/icons=${icons_boundary}`,
 				],
 				{
 					cwd: root,
@@ -142,28 +129,6 @@ test(
 				},
 			)
 			assert.equal(bundle.status, 0, bundle.stderr + bundle.stdout)
-			const schema_dirs = [
-				"AstalNotifd-0.1.typelib",
-				"Gtk-4.0.typelib",
-				"GDesktopEnums-3.0.typelib",
-			].map((name) => {
-				const typelib_dir = process.env.GI_TYPELIB_PATH?.split(":").find(
-					(path) => existsSync(join(path, name)),
-				)
-				assert.ok(typelib_dir, `${name} is required for the native fixture`)
-				const schemas = join(typelib_dir, "../../share/gsettings-schemas")
-				const dirs = readdirSync(schemas)
-					.map((child) => join(schemas, child))
-					.filter((path) =>
-						existsSync(join(path, "glib-2.0/schemas/gschemas.compiled")),
-					)
-				assert.equal(
-					dirs.length,
-					1,
-					`compiled schemas for ${name} must be available`,
-				)
-				return dirs[0]
-			})
 
 			for (const scale of [100, 150]) {
 				const runtime = join(dir, `runtime-${scale}`)
@@ -172,6 +137,7 @@ test(
 				mkdirSync(home, { mode: 0o700 })
 				const config = join(dir, `sway-${scale}.conf`)
 				writeFileSync(config, "output HEADLESS-1 resolution 960x600\n")
+
 				const env: NodeJS.ProcessEnv = {
 					...process.env,
 					XDG_RUNTIME_DIR: runtime,
@@ -188,9 +154,7 @@ test(
 					GDK_DISABLE: "vulkan",
 					GTK_A11Y: "none",
 					GSETTINGS_BACKEND: "memory",
-					XDG_DATA_DIRS: [...schema_dirs, process.env.XDG_DATA_DIRS]
-						.filter(Boolean)
-						.join(":"),
+					XDG_DATA_DIRS: schema_data_dirs(),
 					FIXTURE_CSS: css_path,
 					FIXTURE_SCALE: String(scale),
 				}
@@ -204,6 +168,7 @@ test(
 					"DBUS_SESSION_BUS_ADDRESS",
 				])
 					delete env[key]
+
 				let compositor,
 					application,
 					sway_log = "",
@@ -218,6 +183,7 @@ test(
 						stream.on("data", (chunk) => {
 							sway_log = (sway_log + chunk).slice(-8192)
 						})
+
 					const deadline = Date.now() + 6000
 					let socket
 					while (
@@ -229,6 +195,7 @@ test(
 						if (!socket) await wait(50)
 					}
 					assert.ok(socket, `private Sway did not start: ${sway_log}`)
+
 					application = spawn(
 						"dbus-run-session",
 						["--config-file=" + bus_config, "--", bundle_path],
@@ -243,6 +210,7 @@ test(
 						stream.on("data", (chunk) => {
 							app_log = (app_log + chunk).slice(-16384)
 						})
+
 					let timer
 					let result
 					try {
@@ -261,6 +229,7 @@ test(
 					} finally {
 						clearTimeout(timer)
 					}
+
 					const [code, signal] = result
 					assert.equal(
 						code,
@@ -284,27 +253,28 @@ test(
 	},
 )
 
-const fixture = `
-import { createBinding, createComputed, createRoot, createState, onCleanup } from "ags"
-import { createPoll } from "ags/time"
-import { Astal, Gdk, Gtk } from "ags/gtk4"
+const boundary_fixture = `
+import { createState } from "ags"
+import { Gdk, Gtk } from "ags/gtk4"
 import app from "ags/gtk4/app"
 import GObject from "gi://GObject"
 import GLib from "gi://GLib"
-import Pango from "gi://Pango"
-import AstalNotifd from "gi://AstalNotifd"
 
 const scale_number = Number(GLib.getenv("FIXTURE_SCALE"))
 const [scale] = createState(scale_number)
 const [position] = createState("top-right")
 const [transition_duration] = createState(0)
 const scaled = (px: number) => scale.as((value) => Math.round((px * value) / 100))
+const slide_for_position = (value: string) => value.startsWith("bottom")
+    ? Gtk.RevealerTransitionType.SLIDE_UP : Gtk.RevealerTransitionType.SLIDE_DOWN
+const unix_seconds = () => Math.floor(Date.now() / 1000)
 const options = { scale, transition: { duration: transition_duration }, notifications: { position,
-    dismiss: { peek: () => 60000 }, blacklist: { subscribe: () => () => {} } } }
+    dismiss: createState(60000)[0], blacklist: createState([])[0] } }
 const icons = { ui: { close: "window-close-symbolic" }, fallback: { notification: "dialog-information-symbolic" } }
-const env = { paths: { home: "/private" } }
 const substitute_icon_name = (name: string) => name
 const notification_action_available = (_id: string) => true
+const capture_kinds = {}
+const seconds_per_minute = 60, seconds_per_hour = 3600, seconds_per_day = 86_400
 const active_timers = new Set<number>()
 const timeout = (ms: number, fn: () => void) => {
     let id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
@@ -318,8 +288,6 @@ const timeout = (ms: number, fn: () => void) => {
         if (id) { GLib.source_remove(id); active_timers.delete(id); id = 0 }
     } }
 }
-const attempt = (fn: () => void) => { try { fn(); return { ok: true } } catch (err) { return { ok: false, err } } }
-const log_error = (result: { ok: boolean; err?: unknown }) => { if (!result.ok) console.error(result.err) }
 const [texture, set_texture] = createState<Gdk.Texture | null>(null)
 const classify_image_uri = (_uri: string) => "local"
 const create_texture_accessor = (_uri: string, _size: number, _fit: string) => texture
@@ -349,9 +317,19 @@ const Manager = GObject.registerClass({ Properties: {
     is_blacklisted(_item: unknown) { return false }
 })
 const notification_manager = new Manager()
-const PanelButton = (_props: unknown) => null
+export default options
+export { app, scale_number, set_texture, notification_daemon, notification_manager, active_timers,
+    scaled, slide_for_position, icons, substitute_icon_name, notification_action_available,
+    seconds_per_minute, seconds_per_hour, seconds_per_day, unix_seconds, timeout,
+    classify_image_uri, create_texture_accessor, decode_size, capture_kinds, items }
+`
 
-INJECT_PRODUCTION
+const fixture = `
+import { Astal, Gdk, Gtk } from "ags/gtk4"
+import app from "ags/gtk4/app"
+import GLib from "gi://GLib"
+import { scale_number, set_texture, notification_daemon, notification_manager, active_timers, items } from "./boundary"
+import { Notifications } from "./Notifications"
 
 const summary = "A long synthetic title that must wrap within the right-anchored surface"
 const body = "UnbrokenSegment".repeat(32) + " plans and details. ".repeat(20)
@@ -371,15 +349,15 @@ function children(widget: Gtk.Widget): Gtk.Widget[] {
 function walk(widget: Gtk.Widget): Gtk.Widget[] { return [widget, ...children(widget).flatMap(walk)] }
 function one(widgets: Gtk.Widget[], name: string) {
     const result = widgets.find(widget => widget.has_css_class(name))
-    if (!result) throw Error("missing " + name)
+    check(result, "missing " + name)
     return result
 }
 function bounds(widget: Gtk.Widget, window: Gtk.Widget) {
     const [ok, rect] = widget.compute_bounds(window)
-    if (!ok) throw Error("cannot compute bounds for " + widget.get_css_classes().join("."))
+    check(ok, "cannot compute bounds for " + widget.get_css_classes().join("."))
     return [rect.origin.x, rect.origin.y, rect.size.width, rect.size.height]
 }
-function check(condition: boolean, message: string) { if (!condition) throw Error(message) }
+function check(condition: boolean, message: string) { if (!condition) throw new Error(message) }
 function fits(widget: Gtk.Widget, window: Gtk.Widget) {
     const [x, , width] = bounds(widget, window)
     check(x >= -1 && x + width <= window.get_width() + 1,

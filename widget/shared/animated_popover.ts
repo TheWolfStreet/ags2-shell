@@ -1,7 +1,7 @@
 import { Gtk } from "ags/gtk4"
 import GObject from "ags/gobject"
 
-import options from "$shell/options"
+import options, { bar_on_top } from "$shell/options"
 
 class AnimatedPopoverImpl extends Gtk.Popover {
 	revealer?: Gtk.Revealer
@@ -20,6 +20,7 @@ class AnimatedPopoverImpl extends Gtk.Popover {
 			revealer.set_reveal_child(false)
 			return
 		}
+
 		super.vfunc_hide()
 	}
 
@@ -30,14 +31,24 @@ class AnimatedPopoverImpl extends Gtk.Popover {
 
 const AnimatedPopover = GObject.registerClass(AnimatedPopoverImpl)
 
-export function create_animated_popover(
-	position: Gtk.PositionType,
-	add_menu_class = true,
-): { popover: Gtk.Popover; revealer: Gtk.Revealer; dispose: () => void } {
+export function create_animated_popover({
+	position,
+	menu = true,
+}: { position?: Gtk.PositionType; menu?: boolean } = {}): {
+	popover: Gtk.Popover
+	revealer: Gtk.Revealer
+	dispose: () => void
+} {
 	const popover = new AnimatedPopover() as AnimatedPopoverImpl
 	popover.set_has_arrow(false)
-	popover.set_position(position)
-	if (add_menu_class) popover.add_css_class("menu")
+	popover.set_position(position ?? bar_popover_position())
+	const unsubscribe_position =
+		position === undefined
+			? options.bar.position.subscribe(() =>
+					popover.set_position(bar_popover_position()),
+				)
+			: undefined
+	if (menu) popover.add_css_class("menu")
 
 	const revealer = new Gtk.Revealer({
 		transitionType: Gtk.RevealerTransitionType.SLIDE_DOWN,
@@ -58,20 +69,15 @@ export function create_animated_popover(
 		popover,
 		revealer,
 		dispose: () => {
+			unsubscribe_position?.()
 			unsubscribe_duration()
 			revealer.disconnect(handler)
+			popover.unparent()
 		},
 	}
 }
 
 function bar_popover_position() {
-	if (options.bar.position.peek() === "top-center")
-		return Gtk.PositionType.BOTTOM
+	if (bar_on_top(options.bar.position.peek())) return Gtk.PositionType.BOTTOM
 	return Gtk.PositionType.TOP
-}
-
-export function follow_bar_position(popover: Gtk.Popover): () => void {
-	const update = () => popover.set_position(bar_popover_position())
-	update()
-	return options.bar.position.subscribe(update)
 }

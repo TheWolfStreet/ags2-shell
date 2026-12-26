@@ -101,6 +101,8 @@ in {
     };
     Service = {
       ExecStart = "${shell}/bin/ags2-shell";
+      ExecStop = ''${pkgs.bash}/bin/bash -c 'if test -n "$$MAINPID"; then ${ags}/bin/ags request --instance ags2-shell quit && exec ${pkgs.coreutils}/bin/tail --pid="$$MAINPID" -f /dev/null; fi' '';
+      TimeoutStopSec = "10s";
       KillMode = "mixed";
       Restart = "on-failure";
     };
@@ -174,8 +176,7 @@ ags toggle --instance ags2-shell <window>
 | `launcher`        | Application search and favorites             |
 | `overview`        | Workspaces and clients                       |
 | `quicksettings`   | Device controls and the Settings entry point |
-| `datemenu`        | Calendar and date menu                       |
-| `notifications`   | Notification history                         |
+| `datemenu`        | Calendar and notification history            |
 | `powermenu`       | Session and power actions                    |
 | `settings-dialog` | Shell settings                               |
 

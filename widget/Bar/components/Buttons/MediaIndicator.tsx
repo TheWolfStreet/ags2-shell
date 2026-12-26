@@ -6,30 +6,31 @@ import {
 	With,
 } from "ags"
 import { Gtk } from "ags/gtk4"
-import { timeout, type timer } from "$lib/time"
 
 import AstalMpris from "gi://AstalMpris"
 import Pango from "gi://Pango"
 
-import options from "$shell/options"
-import { PanelButton } from "../PanelButton"
+import { timeout, type timer } from "$lib/time"
 import icons from "$lib/icons"
+
+import options from "$shell/options"
+
+import { PanelButton } from "../PanelButton"
 
 const media = AstalMpris.get_default()
 
 export function MediaIndicator() {
 	const player = create_preferred_player()
 	const { reveal, bind_track_title, on_enter, on_leave } = create_media_reveal()
-
 	return (
 		<box visible={player.as((value) => value != null)}>
 			<With value={player}>
 				{(current_player) => {
 					if (!current_player) return <box visible={false} />
 
+					bind_track_title(current_player)
 					return (
 						<PanelButton
-							visible
 							class="media"
 							onClicked={() => toggle_playback(current_player)}
 						>
@@ -46,7 +47,6 @@ export function MediaIndicator() {
 								<revealer
 									transitionType={Gtk.RevealerTransitionType.SLIDE_LEFT}
 									revealChild={reveal}
-									$={(self) => bind_track_title(self, current_player)}
 								>
 									<label
 										valign={Gtk.Align.CENTER}
@@ -84,34 +84,37 @@ function create_preferred_player() {
 }
 
 function create_media_reveal() {
+	let hovered = false
 	const [reveal, set_reveal] = createState(false)
-	let track_time: timer | undefined
+	let track_time: timer | null = null
 
 	function cancel_track_time() {
 		track_time?.cancel()
-		track_time = undefined
+		track_time = null
 	}
 
-	function hide_reveal_later(revealer: Gtk.Revealer) {
+	function hide_reveal_later() {
 		track_time = timeout(options.notifications.dismiss.peek(), () => {
-			if (!revealer.in_destruction()) set_reveal(false)
-			track_time = undefined
+			set_reveal(false)
+			track_time = null
 		})
 	}
 
-	function bind_track_title(revealer: Gtk.Revealer, player: AstalMpris.Player) {
+	function bind_track_title(player: AstalMpris.Player) {
 		let current_title = ""
-		const connection = player.connect("notify::title", () => {
+		const title_handler = player.connect("notify::title", () => {
 			const next_title = player.get_title()
 			if (current_title === next_title) return
 
 			current_title = next_title
 			set_reveal(true)
 			cancel_track_time()
-			hide_reveal_later(revealer)
+			if (!hovered) hide_reveal_later()
 		})
+
 		onCleanup(() => {
-			player.disconnect(connection)
+			hovered = false
+			player.disconnect(title_handler)
 			cancel_track_time()
 			set_reveal(false)
 		})
@@ -122,10 +125,14 @@ function create_media_reveal() {
 		reveal,
 		bind_track_title,
 		on_enter: () => {
+			hovered = true
 			cancel_track_time()
 			set_reveal(true)
 		},
-		on_leave: () => set_reveal(false),
+		on_leave: () => {
+			hovered = false
+			set_reveal(false)
+		},
 	}
 }
 

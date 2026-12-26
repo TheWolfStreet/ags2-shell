@@ -1,3 +1,61 @@
+$theme-border: var(--border-width) solid var(--border-color);
+$inset-border: inset 0 0 0 var(--border-width) var(--border-color);
+$widget-relief: var(--neu-widget-highlight), var(--neu-widget-shadow);
+$dialog-divider: 1px solid var(--border-color);
+$menu-width: 180px;
+$surface-gap: max(var(--spacing), 8px);
+$menu-action-padding: calc(var(--padding) * 0.8);
+
+@function fg-alpha($percent) {
+	@return color-mix(in srgb, var(--fg) #{$percent}, transparent);
+}
+
+@mixin selector-content {
+	padding: var(--padding);
+
+	> *:not(:last-child) {
+		margin-bottom: var(--spacing);
+	}
+}
+
+@mixin rounded-ends {
+	&:first-child {
+		border-radius: var(--radius) var(--radius) 0 0;
+	}
+
+	&:last-child {
+		border-radius: 0 0 var(--radius) var(--radius);
+	}
+
+	&:first-child:last-child {
+		border-radius: var(--radius);
+	}
+}
+
+@mixin entry-icon {
+	all: unset;
+	color: fg-alpha(60%);
+	-gtk-icon-size: var(--icon-size);
+	margin-right: calc(var(--spacing) / 2);
+}
+
+@mixin menu-separator {
+	margin: calc(var(--radius) / 2);
+	min-height: 1px;
+	background-color: fg-alpha(20%);
+}
+
+@mixin menu-surface {
+	box-shadow: 0 0 5px 0 var(--shadow-color);
+	margin: $surface-gap;
+	border: var(--border-width) solid var(--popover-border-color);
+	background-color: var(--bg);
+	backdrop-filter: var(--backdrop-filter);
+	color: var(--fg);
+	border-radius: calc(var(--popover-radius) / 2);
+	padding: calc(var(--padding) / 2);
+}
+
 @mixin focus-ring($color: var(--primary-bg)) {
 	outline: calc(var(--border-width) / 2) solid $color;
 	outline-offset: -1px;
@@ -37,17 +95,14 @@
 	padding: var(--padding);
 	background-color: var(--widget-bg);
 	box-shadow:
-		inset 0 0 0 var(--border-width) var(--border-color),
-		var(--neu-button-highlight),
-		var(--neu-button-shadow);
+		$inset-border, var(--neu-button-highlight), var(--neu-button-shadow);
 	font-weight: bold;
 
 	&:hover:not(.active) {
 		background-color: var(--hover-bg);
 		color: var(--hover-fg);
 		box-shadow:
-			inset 0 0 0 var(--border-width) var(--border-color),
-			var(--neu-button-hover-highlight),
+			$inset-border, var(--neu-button-hover-highlight),
 			var(--neu-button-hover-shadow);
 	}
 
@@ -56,22 +111,20 @@
 	}
 
 	&:active,
-	&.on,
 	&.active,
 	&:checked {
 		background-image: var(--active-gradient);
 		background-color: var(--primary-bg);
 		color: var(--primary-fg);
 		box-shadow:
-			inset 0 0 0 var(--border-width) var(--border-color),
-			var(--neu-button-active-highlight),
+			$inset-border, var(--neu-button-active-highlight),
 			var(--neu-button-active-shadow);
 	}
 
 	&:disabled {
 		box-shadow: none;
 		background-color: transparent;
-		color: color-mix(in srgb, var(--fg) 30%, transparent);
+		color: fg-alpha(30%);
 	}
 }
 
@@ -88,7 +141,7 @@
 
 	.header {
 		padding: var(--padding);
-		border-bottom: 1px solid var(--border-color);
+		border-bottom: $dialog-divider;
 
 		label.title {
 			font-weight: 700;

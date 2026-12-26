@@ -1,5 +1,7 @@
 import { Accessor, createState, type Setter } from "ags"
+
 import { is_record } from "$lib/json"
+import { hex_color_pattern } from "$lib/colors"
 import { err, log_error, ok, type result } from "$lib/result"
 import { create_store, type store } from "$lib/store"
 
@@ -80,16 +82,18 @@ export class Opt<T> extends Accessor<T> {
 		current: T = initial,
 	) {
 		const default_value = snapshot_leaf(initial)
-		const [acc, set] = createState(
+		const [value, set_value] = createState(
 			same_leaf(current, default_value)
 				? default_value
 				: snapshot_leaf(current),
 		)
+
 		super(
-			() => acc.peek(),
-			(cb) => acc.subscribe(cb),
+			() => value.peek(),
+			(cb) => value.subscribe(cb),
 		)
-		this.#setter = set
+
+		this.#setter = set_value
 		this.#default = default_value
 		this.#store = store
 		this.id = id
@@ -129,7 +133,7 @@ export class Opt<T> extends Accessor<T> {
 
 	set(v: T): result<void> {
 		if (!this.valid(v)) {
-			const result = err(new Error(`Invalid value for option ${this.id}`))
+			const result = err(`Invalid value for option ${this.id}`)
 			log_error(result, "option.set: Rejected value")
 			return result
 		}
@@ -170,7 +174,6 @@ function valid_leaf(
 ): boolean {
 	if (rule?.kind === "choice")
 		return rule.values.some((allowed) => Object.is(allowed, value))
-
 	if (Array.isArray(initial))
 		return (
 			Array.isArray(value) &&
@@ -182,16 +185,19 @@ function valid_leaf(
 					item.length <= 256,
 			)
 		)
+
 	if (typeof initial === "boolean") return typeof value === "boolean"
 	if (typeof initial === "string") {
 		if (typeof value !== "string" || value.length > 4096) return false
 		if (rule?.kind === "font")
 			return /^[^\n\r\\";{}]+\s+[1-9]\d*(?:\.\d+)?$/.test(value)
-		if (rule?.kind === "color") return /^#[0-9a-f]{6}$/i.test(value)
+		if (rule?.kind === "color") return hex_color_pattern.test(value)
 		return !/[\x00-\x1f]/.test(value)
 	}
+
 	if (typeof initial === "number") {
 		if (typeof value !== "number" || !Number.isFinite(value)) return false
+
 		const bounds = rule?.kind === "range" ? rule : default_range
 		return (
 			value >= bounds.min &&
@@ -212,24 +218,24 @@ type options<T> =
 export function create_options<T>(node: T, path: string) {
 	const store = create_store(path)
 
-	function build_options(node: unknown, path: string): unknown {
+	function build_options(node: unknown, key: string): unknown {
 		if (is_record(node) && !(node instanceof Ruled)) {
 			const built: Record<string, unknown> = {}
-			for (const [key, child] of Object.entries(node))
-				built[key] = build_options(child, path ? `${path}.${key}` : key)
+			for (const [name, child] of Object.entries(node))
+				built[name] = build_options(child, key ? `${key}.${name}` : name)
 			return built
 		}
 
 		const initial = node instanceof Ruled ? node.initial : node
 		const rule = node instanceof Ruled ? node.rule : inferred_rule(initial)
-		const stored = path ? store.get(path) : undefined
-		if (stored === undefined) return new Opt(initial, path, rule, store)
+		const stored = key ? store.get(key) : undefined
+		if (stored === undefined) return new Opt(initial, key, rule, store)
 		if (valid_leaf(stored, initial, rule))
-			return new Opt(initial, path, rule, store, stored)
-		store.del(path)
-		return new Opt(initial, path, rule, store)
-	}
+			return new Opt(initial, key, rule, store, stored)
 
+		store.del(key)
+		return new Opt(initial, key, rule, store)
+	}
 	return { options: build_options(node, "") as options<T>, flush: store.flush }
 }
 
@@ -239,17 +245,18 @@ export function collect_options(opts: unknown): Opt<any>[] {
 	return Object.values(opts).flatMap((child) => collect_options(child))
 }
 
+export function is_changed(opt: Opt<any>): boolean {
+	return opt() !== opt.get_default()
+}
+
 export function subscribe_options(
-	opts: unknown,
-	prefixes: readonly string[],
+	nodes: readonly unknown[],
 	callback: () => void,
 ): () => void {
-	const disposers = collect_options(opts)
-		.filter((opt) =>
-			prefixes.some(
-				(prefix) => opt.id === prefix || opt.id.startsWith(`${prefix}.`),
-			),
-		)
+	const disposers = nodes
+		.flatMap((node) => collect_options(node))
 		.map((opt) => opt.subscribe(callback))
-	return () => disposers.forEach((dispose) => dispose())
+	return () => {
+		for (const dispose of disposers) dispose()
+	}
 }

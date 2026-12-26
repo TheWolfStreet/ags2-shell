@@ -5,11 +5,13 @@ import GObject from "gi://GObject"
 import Pango from "gi://Pango"
 
 import icons from "$lib/icons"
-import { attempt } from "$lib/result"
-import { is_dialog_dismissed, read_value, type maybe_accessor } from "$lib/ui"
-import type { Opt } from "$lib/options"
-import { choose_icon } from "widget/shared/icon_chooser"
+import { hex_byte } from "$lib/colors"
+import { attempt, log_error } from "$lib/result"
+import { is_dialog_dismissed, read_value, type maybe_accessor } from "$lib/gtk"
+import type { Opt } from "$lib/option_schema"
 import { icon_tooltip } from "$lib/text"
+
+import { choose_icon } from "widget/shared/icon_picker_dialog"
 
 const { CENTER } = Gtk.Align
 const { FONT } = Gtk.FontLevel
@@ -20,17 +22,18 @@ type enum_value = string | number
 
 export type setter_props = {
 	opt: Opt<any>
-	enums?: maybe_accessor<readonly enum_value[]>
+	choices?: maybe_accessor<readonly enum_value[]>
 }
 
 type enum_setter_props = {
 	opt: Opt<any>
-	values: maybe_accessor<readonly enum_value[]>
+	choices: maybe_accessor<readonly enum_value[]>
 }
 
 function is_regular_font(item: GObject.Object) {
 	if (item instanceof FontFamily) return true
 	if (!(item instanceof FontFace)) return false
+
 	const face_name = item.get_face_name().toLowerCase()
 	return face_name === "regular" || face_name === "normal"
 }
@@ -44,28 +47,29 @@ function create_font_dialog() {
 }
 
 const font_dialog = create_font_dialog()
+const color_dialog = new Gtk.ColorDialog()
 
 function channel_hex(channel: number) {
-	return Math.round(255 * channel)
-		.toString(16)
-		.padStart(2, "0")
+	return hex_byte(Math.round(255 * channel))
 }
 
 function to_hex({ red, green, blue }: Gdk.RGBA) {
 	return `#${[red, green, blue].map(channel_hex).join("")}`
 }
 
-function EnumSetter({ opt, values }: enum_setter_props) {
-	const available = createComputed(() => read_value(values).length > 0)
-	const step = (dir: 1 | -1) => {
-		const choices = read_value(values)
-		if (!choices.length) return
-		const current_index = choices.findIndex((value) => value === opt.peek())
+function EnumSetter({ opt, choices }: enum_setter_props) {
+	const available = createComputed(() => read_value(choices).length > 0)
+	function step(dir: 1 | -1) {
+		const list = read_value(choices)
+		if (!list.length) return
+
+		const current_index = list.findIndex((value) => value === opt.peek())
 		if (current_index < 0) {
-			opt.set(choices[0])
+			opt.set(list[0])
 			return
 		}
-		opt.set(choices[(current_index + dir + choices.length) % choices.length])
+
+		opt.set(list[(current_index + dir + list.length) % list.length])
 	}
 	return (
 		<box class="enum-setter" sensitive={available}>
@@ -88,9 +92,9 @@ function FontSetter({ opt }: { opt: Opt<any> }) {
 	function store_font(self: Gtk.FontDialogButton) {
 		const desc = self.get_font_desc()
 		if (!desc) return
+
 		opt.set(`${desc.get_family()} ${desc.get_size() / SCALE}`)
 	}
-
 	return (
 		<Gtk.FontDialogButton
 			class="setting-setter"
@@ -108,29 +112,24 @@ function FontSetter({ opt }: { opt: Opt<any> }) {
 }
 
 function ColorSetter({ opt }: { opt: Opt<any> }) {
-	const dialog = new Gtk.ColorDialog()
-
 	function choose_color(self: Gtk.Button) {
 		const initial = new RGBA()
 		initial.parse(String(opt.peek()))
+
 		const root = self.get_root()
-		dialog.choose_rgba(
+		color_dialog.choose_rgba(
 			root instanceof Gtk.Window ? root : null,
 			initial,
 			null,
-			(_source, result) => {
+			(_source, response) => {
 				const chosen = attempt(() =>
-					opt.set(to_hex(dialog.choose_rgba_finish(result))),
+					opt.set(to_hex(color_dialog.choose_rgba_finish(response))),
 				)
 				if (!chosen.ok && !is_dialog_dismissed(chosen.err))
-					console.error(
-						"settings.color_dialog: Failed to choose color",
-						chosen.err,
-					)
+					log_error(chosen, "settings.color_dialog: Failed to choose color")
 			},
 		)
 	}
-
 	return (
 		<button
 			class="color-setter"
@@ -140,14 +139,14 @@ function ColorSetter({ opt }: { opt: Opt<any> }) {
 		>
 			<box
 				class="color-swatch"
-				css={createComputed(() => `background-color: ${String(opt())};`)}
+				css={opt.as((value) => `background-color: ${String(value)};`)}
 			/>
 		</button>
 	)
 }
 
 function IconSetter({ opt }: { opt: Opt<any> }) {
-	const name = createComputed(() => String(opt()))
+	const name = opt.as((value) => String(value))
 	return (
 		<button
 			class="icon-setter"
@@ -160,49 +159,62 @@ function IconSetter({ opt }: { opt: Opt<any> }) {
 	)
 }
 
-export default function Setter({ opt, enums }: setter_props) {
-	const editor = enums ? "enum" : opt.editor()
+function NumberSetter({ opt }: { opt: Opt<any> }) {
+	const { min, max } = opt.bounds()
+	return (
+		<Gtk.SpinButton
+			valign={CENTER}
+			adjustment={
+				new Gtk.Adjustment({
+					lower: min,
+					upper: max,
+					stepIncrement: 1,
+					pageIncrement: 5,
+				})
+			}
+			numeric
+			value={opt.as((value) => Number(value))}
+			onValueChanged={(self) => opt.set(self.value)}
+		/>
+	)
+}
+
+function TextSetter({ opt }: { opt: Opt<any> }) {
+	return (
+		<entry
+			valign={CENTER}
+			tooltipText="Enter text"
+			text={opt.as((value) => String(value))}
+			onNotifyText={(self) => {
+				if (!opt.set(self.get_text()).ok) self.set_text(String(opt.peek()))
+			}}
+		/>
+	)
+}
+
+function SwitchSetter({ opt }: { opt: Opt<any> }) {
+	return (
+		<switch
+			valign={CENTER}
+			state={opt.as((value) => Boolean(value))}
+			active={opt.as((value) => Boolean(value))}
+			onNotifyState={(self) => opt.set(self.get_state())}
+		/>
+	)
+}
+
+export function Setter({ opt, choices }: setter_props) {
+	const editor = choices ? "enum" : opt.editor()
 
 	switch (editor) {
-		case "number": {
-			const { min, max } = opt.bounds()
-			return (
-				<Gtk.SpinButton
-					valign={CENTER}
-					adjustment={
-						new Gtk.Adjustment({
-							lower: min,
-							upper: max,
-							stepIncrement: 1,
-							pageIncrement: 5,
-						})
-					}
-					numeric
-					value={createComputed(() => Number(opt()))}
-					onValueChanged={(self) => opt.set(self.value)}
-				/>
-			)
-		}
+		case "number":
+			return <NumberSetter opt={opt} />
 		case "string":
-			return (
-				<entry
-					valign={CENTER}
-					tooltipText="Enter text"
-					text={createComputed(() => String(opt()))}
-					onNotifyText={(self) => opt.set(self.get_text())}
-				/>
-			)
+			return <TextSetter opt={opt} />
 		case "enum":
-			return <EnumSetter opt={opt} values={enums ?? opt.choices() ?? []} />
+			return <EnumSetter opt={opt} choices={choices ?? opt.choices() ?? []} />
 		case "boolean":
-			return (
-				<switch
-					valign={CENTER}
-					state={createComputed(() => Boolean(opt()))}
-					active={createComputed(() => Boolean(opt()))}
-					onNotifyState={(self) => opt.set(self.get_state())}
-				/>
-			)
+			return <SwitchSetter opt={opt} />
 		case "font":
 			return <FontSetter opt={opt} />
 		case "color":

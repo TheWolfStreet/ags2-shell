@@ -1,24 +1,23 @@
 import { Gtk } from "ags/gtk4"
 import { onCleanup } from "ags"
-import { idle, type timer } from "$lib/time"
 
 import Gio from "gi://Gio"
 import GLib from "gi://GLib"
 import AstalTray from "gi://AstalTray"
 
-import {
-	create_animated_popover,
-	follow_bar_position,
-} from "widget/shared/animated_popover"
+import { idle, type timer } from "$lib/time"
 import icons from "$lib/icons"
 
-const { VERTICAL, HORIZONTAL } = Gtk.Orientation
-const { BOTTOM, RIGHT } = Gtk.PositionType
+import { create_animated_popover } from "widget/shared/animated_popover"
+
+const { HORIZONTAL, VERTICAL } = Gtk.Orientation
+const { RIGHT } = Gtk.PositionType
 const { START, CENTER } = Gtk.Align
 
 const string_variant = GLib.VariantType.new("s")
 const max_menu_depth = 16
 const max_menu_items = 200
+
 const action_group_signals = [
 	"action-added",
 	"action-removed",
@@ -102,9 +101,9 @@ function check_icon() {
 function build_item_button(
 	model: Gio.MenuModel,
 	index: number,
-	label: string,
 	context: menu_context,
 ) {
+	const label = attribute_string(model, index, "label")
 	const name = action_name(attribute_string(model, index, "action"))
 	const target = model.get_item_attribute_value(index, "target", null)
 	const group = owning_group(context.action_group, name)
@@ -138,21 +137,21 @@ function build_submenu_button(
 	content.append(new Gtk.Image({ iconName: icons.ui.next, valign: CENTER }))
 	button.set_child(content)
 
-	const { popover, revealer, dispose } = create_animated_popover(RIGHT)
+	const { popover, revealer, dispose } = create_animated_popover({
+		position: RIGHT,
+	})
 	popover.set_parent(button)
-	const close_root = () => {
+	function close_root() {
 		popover.popdown()
 		context.close_root()
 	}
+
 	revealer.set_child(
 		build_menu_box(submodel, { ...context, close_root }, depth + 1),
 	)
 
 	button.connect("clicked", () => popover.popup())
-	context.register(() => {
-		dispose()
-		popover.unparent()
-	})
+	context.register(dispose)
 	return button
 }
 
@@ -165,19 +164,28 @@ function append_entry(
 ) {
 	const section = model.get_item_link(index, "section")
 	if (section) {
-		if (box.get_last_child()) box.append(new Gtk.Separator())
+		const previous = box.get_last_child()
 		append_model(box, section, context, depth + 1)
+		const next = previous?.get_next_sibling()
+		if (previous && next && !(next instanceof Gtk.Separator))
+			box.insert_child_after(new Gtk.Separator(), previous)
 		return
 	}
 
-	const label = attribute_string(model, index, "label")
 	const submenu = model.get_item_link(index, "submenu")
 	if (submenu) {
-		box.append(build_submenu_button(label, submenu, context, depth))
+		box.append(
+			build_submenu_button(
+				attribute_string(model, index, "label"),
+				submenu,
+				context,
+				depth,
+			),
+		)
 		return
 	}
 
-	box.append(build_item_button(model, index, label, context))
+	box.append(build_item_button(model, index, context))
 }
 
 function append_model(
@@ -187,12 +195,15 @@ function append_model(
 	depth: number,
 ) {
 	if (depth > max_menu_depth || context.ancestors.has(model)) return
+
 	context.ancestors.add(model)
 	const count = model.get_n_items()
+
 	for (let index = 0; index < count && context.budget.remaining > 0; index++) {
 		context.budget.remaining--
 		append_entry(box, model, index, context, depth)
 	}
+
 	context.ancestors.delete(model)
 }
 
@@ -207,92 +218,114 @@ function build_menu_box(
 	return box
 }
 
+function build_root_menu(
+	item: AstalTray.TrayItem,
+	close_root: () => void,
+	register: (cleanup: () => void) => void,
+): Gtk.Box {
+	const model = item.menuModel
+	if (!model) return new Gtk.Box({ orientation: VERTICAL })
+
+	return build_menu_box(
+		model,
+		{
+			action_group: item.actionGroup,
+			close_root,
+			register,
+			budget: { remaining: max_menu_items },
+			ancestors: new Set(),
+		},
+		0,
+	)
+}
+
+function watch_menu_model(
+	model: Gio.MenuModel,
+	mark_dirty: () => void,
+	register: (cleanup: () => void) => void,
+): void {
+	const seen = new Set<Gio.MenuModel>()
+	let remaining = max_menu_items
+
+	function watch(current: Gio.MenuModel, depth: number) {
+		if (depth > max_menu_depth || seen.has(current) || remaining <= 0) return
+
+		seen.add(current)
+		const handler = current.connect("items-changed", mark_dirty)
+		register(() => current.disconnect(handler))
+
+		for (
+			let index = 0;
+			index < current.get_n_items() && remaining > 0;
+			index++
+		) {
+			remaining--
+			for (const link of ["section", "submenu"]) {
+				const child = current.get_item_link(index, link)
+				if (child) watch(child, depth + 1)
+			}
+		}
+	}
+
+	watch(model, 0)
+}
+
 export function create_tray_menu_popover(item: AstalTray.TrayItem) {
-	const { popover, revealer, dispose } = create_animated_popover(BOTTOM)
-	const stop_following = follow_bar_position(popover)
+	const { popover, revealer, dispose } = create_animated_popover()
 	const menu_cleanups = create_cleanups()
 	const model_cleanups = create_cleanups()
 	const action_cleanups = create_cleanups()
 
 	let dirty = true
 	let rebuild_timer: timer | null = null
-	const mark_dirty = () => {
+
+	function mark_dirty() {
 		dirty = true
 		if (!popover.get_mapped() || rebuild_timer) return
+
 		rebuild_timer = idle(() => {
 			rebuild_timer = null
 			if (popover.get_mapped()) ensure_built()
 		})
 	}
 
-	const rebuild = () => {
+	function rebuild() {
 		menu_cleanups.run()
-		const model = item.menuModel
-		if (!model) revealer.set_child(new Gtk.Box({ orientation: VERTICAL }))
-		else
-			revealer.set_child(
-				build_menu_box(
-					model,
-					{
-						action_group: item.actionGroup,
-						close_root: () => popover.popdown(),
-						register: menu_cleanups.add,
-						budget: { remaining: max_menu_items },
-						ancestors: new Set(),
-					},
-					0,
-				),
-			)
+		revealer.set_child(
+			build_root_menu(item, () => popover.popdown(), menu_cleanups.add),
+		)
 		dirty = false
 	}
 
-	const ensure_built = () => {
+	function ensure_built() {
 		if (!dirty) return
+
 		rebuild()
 		connect_model()
 	}
 
-	const connect_model = () => {
+	function connect_model() {
 		model_cleanups.run()
-		const seen = new Set<Gio.MenuModel>()
-		let remaining = max_menu_items
-		const watch = (model: Gio.MenuModel, depth: number) => {
-			if (depth > max_menu_depth || seen.has(model) || remaining <= 0) return
-			seen.add(model)
-			const id = model.connect("items-changed", mark_dirty)
-			model_cleanups.add(() => model.disconnect(id))
-			for (
-				let index = 0;
-				index < model.get_n_items() && remaining > 0;
-				index++
-			) {
-				remaining--
-				for (const link of ["section", "submenu"]) {
-					const child = model.get_item_link(index, link)
-					if (child) watch(child, depth + 1)
-				}
-			}
-		}
 		const model = item.menuModel
-		if (model) watch(model, 0)
+		if (model) watch_menu_model(model, mark_dirty, model_cleanups.add)
 	}
 
-	const connect_action_group = () => {
+	function connect_action_group() {
 		action_cleanups.run()
 		const group = item.actionGroup
 		if (!group) return
+
 		for (const signal of action_group_signals) {
-			const id = group.connect(signal, mark_dirty)
-			action_cleanups.add(() => group.disconnect(id))
+			const handler = group.connect(signal, mark_dirty)
+			action_cleanups.add(() => group.disconnect(handler))
 		}
 	}
 
-	connect_model()
 	connect_action_group()
 
-	const item_connections = [
+	const handlers = [
 		item.connect("notify::menu-model", () => {
-			connect_model()
+			model_cleanups.run()
 			mark_dirty()
 		}),
 		item.connect("notify::action-group", () => {
@@ -302,14 +335,13 @@ export function create_tray_menu_popover(item: AstalTray.TrayItem) {
 	]
 
 	onCleanup(() => {
-		for (const id of item_connections) item.disconnect(id)
+		for (const handler of handlers) item.disconnect(handler)
+
 		rebuild_timer?.cancel()
 		model_cleanups.run()
 		action_cleanups.run()
 		menu_cleanups.run()
-		stop_following()
 		dispose()
-		popover.unparent()
 	})
 
 	return { popover, ensure_built }

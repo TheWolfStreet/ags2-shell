@@ -1,14 +1,13 @@
-import { Accessor, createState, onCleanup } from "ags"
+import { type Accessor, createComputed, createState, onCleanup } from "ags"
 import { Gdk, Gtk } from "ags/gtk4"
-import { interval, timeout, type timer } from "$lib/time"
-import { hyprland } from "$lib/hyprland"
 
 import Gio from "gi://Gio"
 import GLib from "gi://GLib"
 import Graphene from "gi://Graphene"
 
+import { interval, timeout, type timer } from "$lib/time"
+import { hyprland_query, type query_reply } from "$lib/hyprland"
 import {
-	attempt,
 	attempt_async,
 	err,
 	guard_async,
@@ -16,11 +15,16 @@ import {
 	ok,
 	type result,
 } from "$lib/result"
-import { hidden_drag_icon } from "$lib/textures"
+import { blank_texture } from "$lib/textures"
+import { held } from "$lib/gtk"
+
 import options from "$shell/options"
+
 import {
 	build_file_content_provider,
 	read_file_text,
+	uri_list,
+	uri_read_timeout_ms,
 	uri_list_paths,
 } from "./file_operations"
 import {
@@ -29,15 +33,16 @@ import {
 	monitor_of_desktop_path,
 	move_desktop_files,
 	type desktop_grid_data,
-} from "./desktop"
+} from "./desktop_model"
 import { nearest_slot_index_for_point } from "./grid_geometry"
 
 const { DragAction, ModifierType } = Gdk
+const cursor_poll_ms = 150
 
 type drag_state = {
 	paths: string[]
-	anchor: string | null
-	source: string | null
+	anchor: string
+	source: string
 }
 
 type drag_preview = {
@@ -63,20 +68,31 @@ type preview_item = {
 }
 
 type drag_session = {
-	handled: boolean
-	canceled: boolean
+	drag: Gdk.Drag | null
+	outcome: "pending" | "handled" | "canceled"
 	hover: hover | null
 }
 
-const empty_drag: drag_state = { paths: [], anchor: null, source: null }
-const [active_drag, set_active_drag] = createState<drag_state>(empty_drag)
+const [active_drag, set_active_drag] = createState<drag_state | null>(null)
+const empty_paths = new Set<string>()
+const dragged_paths = createComputed(() => {
+	const state = active_drag()
+	return state ? new Set(state.paths) : empty_paths
+})
 const [drag_preview, set_drag_preview] = createState<drag_preview | null>(null)
 const [hover_reset, set_hover_reset] = createState(0)
+
 const targets = new Map<
 	string,
 	(paths: string[], anchor: string, x: number, y: number) => void
 >()
-const session: drag_session = { handled: false, canceled: false, hover: null }
+
+const idle_session: drag_session = {
+	drag: null,
+	outcome: "pending",
+	hover: null,
+}
+let session: drag_session = { ...idle_session }
 
 type point = { x: number; y: number }
 
@@ -99,18 +115,16 @@ function stop_drag_watch() {
 
 function is_point(value: unknown): value is point {
 	if (typeof value !== "object" || value === null) return false
+
 	const candidate = value as Record<string, unknown>
 	return typeof candidate.x === "number" && typeof candidate.y === "number"
 }
 
-async function read_cursor(): Promise<result<point>> {
-	const reply = await attempt_async(() => hyprland.message_async("j/cursorpos"))
+function cursor_position(reply: result<query_reply>): result<point> {
 	if (!reply.ok) return reply
-	const cursor = attempt((): unknown => JSON.parse(reply.value))
-	if (!cursor.ok) return cursor
-	if (!is_point(cursor.value))
-		return err(new Error(`Unexpected cursor reply: ${reply.value}`))
-	return ok(cursor.value)
+	if (!is_point(reply.value.data))
+		return err(`Unexpected cursor reply: ${reply.value.raw}`)
+	return ok(reply.value.data)
 }
 
 // BUG: Hyprland's XWayland drag bridge sends no leave, cancel or finish to the
@@ -118,12 +132,14 @@ async function read_cursor(): Promise<result<point>> {
 // ends the drag. Polling the cursor hides the ghost once it moves without any
 // desktop drag motion, and plain pointer motion back on the desktop, which
 // only arrives once the drag is over, cancels the lost drag.
+
 function watch_lost_drag(source: Gtk.DragSource): lost_drag_watch {
 	let poll: timer | null = null
 	let last_cursor: point | null = null
 	let desktop_motion_since_poll = false
 	let lost = false
 	let failure_logged = false
+	let reading = false
 
 	function stop() {
 		poll?.cancel()
@@ -132,46 +148,49 @@ function watch_lost_drag(source: Gtk.DragSource): lost_drag_watch {
 	}
 
 	async function check_cursor() {
-		const cursor = await read_cursor()
-		if (poll === null) return
+		const active = poll
+		if (!active || reading) return
+
+		reading = true
+		const cursor = cursor_position(await hyprland_query("cursorpos"))
+		reading = false
+		if (active !== poll) return
 		if (!cursor.ok) {
 			if (!failure_logged)
 				log_error(cursor, "desktop.drag: Failed to read cursor")
 			failure_logged = true
 			return
 		}
+
 		const previous = last_cursor
 		last_cursor = cursor.value
 		const moved =
 			previous !== null &&
 			(cursor.value.x !== previous.x || cursor.value.y !== previous.y)
+
 		if (moved && !desktop_motion_since_poll) {
 			stop()
 			lost = true
 			clear_hover_everywhere()
 		}
+
 		desktop_motion_since_poll = false
 	}
-
 	return {
 		saw_desktop_motion() {
 			lost = false
 			desktop_motion_since_poll = true
-			if (poll === null) poll = interval(150, () => void check_cursor())
+			if (poll === null)
+				poll = interval(cursor_poll_ms, () => void check_cursor())
 		},
 		cancel_if_lost() {
 			if (!lost) return
+
 			lost = false
 			source.drag_cancel()
 		},
 		stop,
 	}
-}
-
-function reset_session(): void {
-	session.handled = false
-	session.canceled = false
-	session.hover = null
 }
 
 function size_or(intrinsic: number | undefined, allocated: number): number {
@@ -185,6 +204,7 @@ function preview_item(
 ): preview_item | null {
 	const [translated, x, y] = widget.translate_coordinates(anchor_widget, 0, 0)
 	if (!translated) return null
+
 	const live = Gtk.WidgetPaintable.new(widget)
 	const paintable = live.get_current_image() ?? live
 	return {
@@ -205,6 +225,7 @@ function compose_preview(
 ): Gdk.Paintable | null {
 	const snapshot = new Gtk.Snapshot()
 	snapshot.push_opacity(0.9)
+
 	for (const item of items) {
 		snapshot.save()
 		snapshot.translate(
@@ -213,6 +234,7 @@ function compose_preview(
 		item.paintable.snapshot(snapshot, item.width, item.height)
 		snapshot.restore()
 	}
+
 	snapshot.pop()
 	return snapshot.to_paintable(new Graphene.Size({ width, height }))
 }
@@ -231,9 +253,11 @@ function create_preview(
 	for (const path of paths) {
 		const widget = widgets.get(path)
 		if (!widget) continue
+
 		const item = preview_item(widget, anchor_widget)
 		if (item) items.push(item)
 	}
+
 	if (items.length === 0) return null
 
 	const min_x = Math.min(0, ...items.map((item) => item.x))
@@ -242,6 +266,7 @@ function create_preview(
 	const max_y = Math.max(0, ...items.map((item) => item.y + item.height))
 	const width = Math.max(1, max_x - min_x)
 	const height = Math.max(1, max_y - min_y)
+
 	const paintable = compose_preview(items, min_x, min_y, width, height)
 	if (!paintable) return null
 	return {
@@ -253,30 +278,31 @@ function create_preview(
 	}
 }
 
-function control_held(controller: Gtk.EventController): boolean {
-	return (
-		(controller.get_current_event_state() & ModifierType.CONTROL_MASK) !== 0
-	)
-}
-
-function drop_action(drop: Gdk.Drop, control: boolean): Gdk.DragAction {
+function drop_action(
+	controller: Gtk.EventController,
+	drop: Gdk.Drop,
+): Gdk.DragAction {
 	const actions = drop.get_actions()
-	const internal = active_drag.peek().paths.length > 0
-	if (internal && actions & DragAction.MOVE) return DragAction.MOVE
-	if (control && actions & DragAction.COPY) return DragAction.COPY
+	const drag = drop.get_drag()
+	if (drag && drag === session.drag && actions & DragAction.MOVE)
+		return DragAction.MOVE
+	if (
+		held(controller.get_current_event_state(), ModifierType.CONTROL_MASK) &&
+		actions & DragAction.COPY
+	)
+		return DragAction.COPY
 	if (actions & DragAction.MOVE) return DragAction.MOVE
 	if (actions & DragAction.COPY) return DragAction.COPY
 	return 0
 }
 
 export type desktop_drag_controller = {
-	state: Accessor<drag_state>
+	dragged_paths: Accessor<Set<string>>
 	preview: Accessor<drag_preview | null>
 	position: Accessor<{ x: number; y: number }>
 	hovered: Accessor<boolean>
 	attach_source(widget: Gtk.Widget, path: string, on_begin: () => void): void
 	attach_target(widget: Gtk.Fixed): void
-	track(x: number, y: number): void
 	leave(): void
 }
 
@@ -285,72 +311,60 @@ async function read_drop_paths(
 	cancellable: Gio.Cancellable,
 ): Promise<result<string[]>> {
 	const opened = await attempt_async(() =>
-		drop.read_async(["text/uri-list"], GLib.PRIORITY_DEFAULT, cancellable),
+		drop.read_async([uri_list], GLib.PRIORITY_DEFAULT, cancellable),
 	)
 	if (!opened.ok) return opened
 
 	const [stream] = opened.value
-	if (!stream) return err(new Error("Drop provided no file URI list"))
+	if (!stream) return err("Drop provided no file URI list")
 
 	const text = await read_file_text(stream, cancellable)
 	if (!text.ok) return text
 	return ok([...new Set(uri_list_paths(text.value))])
 }
 
-export function create_desktop_drag_controller(
+function move_selection_to_point(
 	grid: Accessor<desktop_grid_data>,
-): desktop_drag_controller {
-	const [position, set_position] = createState({ x: 0, y: 0 })
-	const [hovered, set_hovered] = createState(false)
-	const widgets = new Map<string, Gtk.Widget>()
-	const unsubscribe_drag = active_drag.subscribe(() => set_hovered(false))
-	const unsubscribe_hover_reset = hover_reset.subscribe(() =>
-		set_hovered(false),
+	paths: string[],
+	anchor: string,
+	point: point,
+) {
+	const { id, metrics } = grid.peek()
+	const slot = metrics
+		? nearest_slot_index_for_point(point.x, point.y, metrics)
+		: 0
+
+	move_desktop_files({ to: id, paths, slot, anchor })
+	desktop_interaction.select(paths)
+}
+
+function finish_drag(snapshot: drag_state | null, delete_data: boolean) {
+	const hover = session.hover
+	if (
+		snapshot &&
+		delete_data &&
+		session.outcome === "pending" &&
+		hover &&
+		hover.monitor_id !== snapshot.source
 	)
-	onCleanup(() => {
-		unsubscribe_drag()
-		unsubscribe_hover_reset()
-	})
+		targets.get(hover.monitor_id)?.(
+			snapshot.paths,
+			snapshot.anchor,
+			hover.x,
+			hover.y,
+		)
 
-	function slot_at(x: number, y: number): number {
-		const metrics = grid.peek().metrics
-		return metrics ? nearest_slot_index_for_point(x, y, metrics) : 0
-	}
+	session = { ...idle_session }
+	stop_drag_watch()
+	set_active_drag(null)
+	set_drag_preview(null)
+	desktop_interaction.redraw()
+}
 
-	function move(paths: string[], anchor: string, slot: number) {
-		move_desktop_files({ to: grid.peek().id, paths, slot, anchor })
-		desktop_interaction.select(paths)
-	}
-
-	function unhandled_foreign_hover(
-		snapshot: drag_state,
-		delete_data: boolean,
-	): hover | null {
-		const hover = session.hover
-		if (!delete_data || session.handled || session.canceled) return null
-		if (snapshot.paths.length === 0 || snapshot.source === null) return null
-		if (hover === null || hover.monitor_id === snapshot.source) return null
-		return hover
-	}
-
-	function finish(snapshot: drag_state, delete_data: boolean) {
-		const hover = unhandled_foreign_hover(snapshot, delete_data)
-		if (hover)
-			targets.get(hover.monitor_id)?.(
-				snapshot.paths,
-				snapshot.anchor ?? snapshot.paths[0],
-				hover.x,
-				hover.y,
-			)
-
-		reset_session()
-		stop_drag_watch()
-		desktop_interaction.press(null)
-		set_active_drag(empty_drag)
-		set_drag_preview(null)
-		desktop_interaction.redraw()
-	}
-
+function create_drag_source(
+	grid: Accessor<desktop_grid_data>,
+	widgets: Map<string, Gtk.Widget>,
+): desktop_drag_controller["attach_source"] {
 	function attach_source(
 		widget: Gtk.Widget,
 		path: string,
@@ -358,45 +372,74 @@ export function create_desktop_drag_controller(
 	) {
 		widgets.set(path, widget)
 		const source = Gtk.DragSource.new()
-		source.set_actions(DragAction.MOVE | DragAction.COPY)
 		source.connect("prepare", (controller, x, y) => {
 			stop_drag_watch()
+			const copying = held(
+				controller.get_current_event_state(),
+				ModifierType.CONTROL_MASK,
+			)
+			controller.set_actions(
+				copying ? DragAction.COPY : DragAction.MOVE | DragAction.COPY,
+			)
+
 			const selected = desktop_interaction.selected.peek()
 			const paths = selected.includes(path) ? selected : [path]
 			set_drag_preview(null)
-			controller.set_icon(hidden_drag_icon(), 0, 0)
+			controller.set_icon(blank_texture(), 0, 0)
+
 			const preview = create_preview(widgets, paths, path, x, y)
+
 			on_begin()
-			reset_session()
+			session = { ...idle_session }
 			desktop_interaction.select(paths)
 			drag_watch = watch_lost_drag(controller)
 			set_active_drag({ paths, anchor: path, source: grid.peek().id })
 			set_drag_preview(preview)
-			return build_file_content_provider({ paths, operation: "cut" })
+			return build_file_content_provider({
+				paths,
+				operation: copying ? "copy" : "cut",
+			})
 		})
-		source.connect("drag-cancel", () => {
+
+		source.connect("drag-begin", (_source, drag) => {
+			session.drag = drag
+		})
+
+		source.connect("drag-cancel", (_source, drag) => {
+			if (session.drag !== drag) return false
+
 			stop_drag_watch()
-			session.canceled = true
+			session.outcome = "canceled"
 			set_drag_preview(null)
 			clear_hover_everywhere()
 			return true
 		})
-		source.connect("drag-end", (_source, _drag, delete_data) =>
-			finish(active_drag.peek(), delete_data),
-		)
+
+		source.connect("drag-end", (_source, drag, delete_data) => {
+			if (session.drag === drag) finish_drag(active_drag.peek(), delete_data)
+		})
+
 		widget.add_controller(source)
 		onCleanup(() => {
 			if (widgets.get(path) === widget) widgets.delete(path)
 		})
 	}
 
-	async function place_drop(
-		drop: Gdk.Drop,
-		action: Gdk.DragAction,
-		x: number,
-		y: number,
-		cancellable: Gio.Cancellable,
-	): Promise<result<boolean>> {
+	return attach_source
+}
+
+async function complete_drop(
+	grid: Accessor<desktop_grid_data>,
+	drop: Gdk.Drop,
+	action: Gdk.DragAction,
+	point: point,
+) {
+	const drag = drop.get_drag()
+	const cancellable = new Gio.Cancellable()
+	const deadline = timeout(uri_read_timeout_ms, () => cancellable.cancel())
+
+	async function place_drop(): Promise<result<boolean>> {
+		const state = drag && drag === session.drag ? active_drag.peek() : null
 		const read = await read_drop_paths(drop, cancellable)
 		if (!read.ok) return read
 
@@ -405,14 +448,23 @@ export function create_desktop_drag_controller(
 			console.error("desktop.drop: Drop contains no local files")
 			return ok(false)
 		}
-
-		const state = active_drag.peek()
-		const internal = paths.every(
-			(path) => state.paths.includes(path) && !!monitor_of_desktop_path(path),
+		if (
+			state &&
+			(session.drag !== drag ||
+				session.outcome === "canceled" ||
+				active_drag.peek() !== state)
 		)
+			return ok(false)
+
+		const internal =
+			state &&
+			paths.every(
+				(path) => state.paths.includes(path) && !!monitor_of_desktop_path(path),
+			)
+
 		if (internal && action === DragAction.MOVE) {
-			session.handled = true
-			move(state.paths, state.anchor ?? paths[0], slot_at(x, y))
+			session.outcome = "handled"
+			move_selection_to_point(grid, state.paths, state.anchor, point)
 			return ok(true)
 		}
 
@@ -420,46 +472,48 @@ export function create_desktop_drag_controller(
 			paths,
 			to: grid.peek().id,
 			operation: action === DragAction.COPY ? "copy" : "move",
+			point,
 		})
 		return ok(
 			imported.failures.length === 0 && imported.created_paths.length > 0,
 		)
 	}
 
-	async function complete_drop(
-		drop: Gdk.Drop,
-		action: Gdk.DragAction,
-		x: number,
-		y: number,
-	) {
-		const cancellable = new Gio.Cancellable()
-		const deadline = timeout(30_000, () => cancellable.cancel())
-		const completed = await guard_async(() =>
-			place_drop(drop, action, x, y, cancellable),
-		)
-		deadline.cancel()
-		const placed =
-			log_error(completed, "desktop.drop: Failed to complete drop") &&
-			completed.value
-		if (!placed) {
-			drop.finish(0)
-			return
-		}
-		set_drag_preview(null)
-		drop.finish(action)
+	const completed = await guard_async(place_drop)
+	deadline.cancel()
+
+	const placed =
+		log_error(completed, "desktop.drop: Failed to complete drop") &&
+		completed.value
+	if (!placed) {
+		drop.finish(0)
+		return
 	}
 
-	function note_hover(
-		controller: Gtk.DropTargetAsync,
-		drop: Gdk.Drop,
-		x: number,
-		y: number,
-	): Gdk.DragAction {
+	if (drag && drag === session.drag && session.outcome !== "canceled")
+		set_drag_preview(null)
+	drop.finish(action)
+}
+
+function create_desktop_drop_target(grid: Accessor<desktop_grid_data>) {
+	const [position, set_position] = createState({ x: 0, y: 0 })
+	const [hovered, set_hovered] = createState(false)
+
+	const unsubscribe_drag = active_drag.subscribe(() => set_hovered(false))
+	const unsubscribe_hover_reset = hover_reset.subscribe(() =>
+		set_hovered(false),
+	)
+
+	onCleanup(() => {
+		unsubscribe_drag()
+		unsubscribe_hover_reset()
+	})
+
+	function note_hover(x: number, y: number): void {
 		const state = active_drag.peek()
 		const monitor_id = grid.peek().id
-		if (state.paths.length > 0 && state.source && state.source !== monitor_id)
+		if (state && state.source !== monitor_id)
 			session.hover = { monitor_id, x, y }
-		return drop_action(drop, control_held(controller))
 	}
 
 	function track(x: number, y: number) {
@@ -476,42 +530,54 @@ export function create_desktop_drag_controller(
 	function attach_target(widget: Gtk.Fixed) {
 		const target = Gtk.DropTargetAsync.new(
 			Gdk.ContentFormats.new_for_gtype(Gdk.FileList.$gtype).union(
-				Gdk.ContentFormats.new(["text/uri-list"]),
+				Gdk.ContentFormats.new([uri_list]),
 			),
 			DragAction.MOVE | DragAction.COPY,
 		)
+
 		target.connect(
 			"accept",
 			(_controller, drop) =>
-				drop.get_formats().contain_gtype(Gdk.FileList.$gtype) ||
-				drop.get_formats().contain_mime_type("text/uri-list"),
+				grid.peek().metrics !== null &&
+				(drop.get_formats().contain_gtype(Gdk.FileList.$gtype) ||
+					drop.get_formats().contain_mime_type(uri_list)),
 		)
 
-		target.connect("drag-enter", note_hover)
+		target.connect("drag-enter", (controller, drop, x, y) => {
+			note_hover(x, y)
+			return drop_action(controller, drop)
+		})
 		target.connect("drag-motion", (controller, drop, x, y) => {
-			const action = note_hover(controller, drop, x, y)
+			note_hover(x, y)
 			track(x, y)
-			return action
+			return drop_action(controller, drop)
 		})
 		target.connect("drag-leave", leave)
+
 		const motion = new Gtk.EventControllerMotion()
 		motion.connect("motion", () => drag_watch?.cancel_if_lost())
 		widget.add_controller(motion)
+
 		target.connect("drop", (controller, drop, x, y) => {
-			const action = drop_action(drop, control_held(controller))
+			const action = drop_action(controller, drop)
 			if (!action) return false
-			void complete_drop(drop, action, x, y)
+
+			void complete_drop(grid, drop, action, { x, y })
 			return true
 		})
 		widget.add_controller(target)
 	}
 
+	return { position, hovered, attach_target, leave }
+}
+
+function track_target(grid: Accessor<desktop_grid_data>): void {
 	function register_target() {
 		const monitor_id = grid.peek().id
 		targets.set(monitor_id, (paths, anchor, x, y) => {
-			session.handled = true
+			session.outcome = "handled"
 			set_drag_preview(null)
-			move(paths, anchor, slot_at(x, y))
+			move_selection_to_point(grid, paths, anchor, { x, y })
 		})
 		return monitor_id
 	}
@@ -520,23 +586,32 @@ export function create_desktop_drag_controller(
 	const unsubscribe = grid.subscribe(() => {
 		const monitor_id = grid.peek().id
 		if (monitor_id === registered) return
+
 		targets.delete(registered)
 		registered = register_target()
 	})
+
 	onCleanup(() => {
 		unsubscribe()
 		targets.delete(registered)
 	})
+}
+
+export function create_desktop_drag_controller(
+	grid: Accessor<desktop_grid_data>,
+	widgets: Map<string, Gtk.Widget>,
+): desktop_drag_controller {
+	const target = create_desktop_drop_target(grid)
+	track_target(grid)
 
 	return {
-		state: active_drag,
+		dragged_paths,
 		preview: drag_preview,
-		position,
-		hovered,
-		attach_source,
-		attach_target,
-		track,
-		leave,
+		position: target.position,
+		hovered: target.hovered,
+		attach_source: create_drag_source(grid, widgets),
+		attach_target: target.attach_target,
+		leave: target.leave,
 	}
 }
 
@@ -549,12 +624,15 @@ export function DragLayer({ drag }: { drag: desktop_drag_controller }) {
 			vexpand
 			$={(fixed) => {
 				fixed.put(picture, 0, 0)
+
 				const place = () => {
 					const ghost = drag.preview.peek()
 					if (!options.desktop.enabled() || !ghost || !drag.hovered.peek()) {
+						if (!ghost) picture.set_paintable(null)
 						picture.visible = false
 						return
 					}
+
 					const point = drag.position.peek()
 					picture.paintable = ghost.paintable
 					picture.widthRequest = ghost.width
@@ -566,13 +644,16 @@ export function DragLayer({ drag }: { drag: desktop_drag_controller }) {
 					)
 					picture.visible = true
 				}
+
 				place()
 				const unsubscribers = [
 					drag.position.subscribe(place),
 					drag.hovered.subscribe(place),
 					drag.preview.subscribe(place),
 				]
-				onCleanup(() => unsubscribers.forEach((unsubscribe) => unsubscribe()))
+				onCleanup(() => {
+					for (const unsubscribe of unsubscribers) unsubscribe()
+				})
 			}}
 		/>
 	)

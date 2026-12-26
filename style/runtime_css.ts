@@ -1,8 +1,23 @@
-import Pango from "gi://Pango"
+import { parse_font } from "$lib/gtk"
+import { hex_byte, hex_color_pattern } from "$lib/colors"
 
 import options from "$shell/options"
 
-const { FontDescription, SCALE } = Pango
+export function screen_corner_radius(
+	radius: number,
+	gaps: number,
+	corners: number,
+): number {
+	return radius * gaps * corners * 0.01
+}
+
+export function default_icon_size(scale: number): number {
+	return Math.max(8, Math.round(16 * scale))
+}
+
+function color_mix(color: string, opacity_percent: number): string {
+	return `color-mix(in srgb, ${color} ${opacity_percent}%, transparent)`
+}
 
 function neumorphic_shadows(
 	is_dark_mode: boolean,
@@ -12,20 +27,23 @@ function neumorphic_shadows(
 	const highlight_color = is_dark_mode ? "white" : fg_color
 	const shadow_base_color = is_dark_mode ? "black" : fg_color
 	const px = (value: number) => `${value * scale}px`
-
+	const highlight = (dark: number, light = dark) =>
+		color_mix(highlight_color, is_dark_mode ? dark : light)
+	const shadow = (dark: number, light = dark) =>
+		color_mix(shadow_base_color, is_dark_mode ? dark : light)
 	return {
-		button_highlight: `inset 0 ${px(1)} 0 0 color-mix(in srgb, ${highlight_color} ${is_dark_mode ? 15 : 10}%, transparent)`,
-		button_shadow: `0 ${px(1)} ${px(2)} 0 color-mix(in srgb, ${shadow_base_color} ${is_dark_mode ? 20 : 14}%, transparent)`,
-		button_hover_highlight: `inset 0 ${px(1)} 0 0 color-mix(in srgb, ${highlight_color} ${is_dark_mode ? 20 : 14}%, transparent)`,
-		button_hover_shadow: `0 ${px(1)} ${px(3)} 0 color-mix(in srgb, ${shadow_base_color} ${is_dark_mode ? 25 : 18}%, transparent)`,
-		button_active_highlight: `inset 0 ${px(1)} 0 0 color-mix(in srgb, white 35%, transparent)`,
-		button_active_shadow: `0 ${px(1)} ${px(3)} 0 color-mix(in srgb, black 35%, transparent)`,
-		widget_highlight: `inset 0 ${px(1)} 0 0 color-mix(in srgb, ${highlight_color} 12%, transparent)`,
-		widget_shadow: `0 ${px(1)} ${px(2)} 0 color-mix(in srgb, ${shadow_base_color} ${is_dark_mode ? 17 : 12}%, transparent)`,
-		trough_inset: `inset 0 ${px(1)} ${px(2)} 0 color-mix(in srgb, ${shadow_base_color} ${is_dark_mode ? 15 : 10}%, transparent), inset 0 ${px(-1)} 0 0 color-mix(in srgb, ${highlight_color} ${is_dark_mode ? 5 : 4}%, transparent)`,
-		progress_highlight: `inset 0 ${px(1)} 0 0 color-mix(in srgb, ${highlight_color} ${is_dark_mode ? 20 : 14}%, transparent)`,
-		progress_shadow: `0 ${px(1)} ${px(1)} 0 color-mix(in srgb, ${shadow_base_color} ${is_dark_mode ? 20 : 14}%, transparent)`,
-		slider_highlight: `inset 0 ${px(1)} 0 0 color-mix(in srgb, ${highlight_color} ${is_dark_mode ? 30 : 22}%, transparent)`,
+		button_highlight: `inset 0 ${px(1)} 0 0 ${highlight(15, 10)}`,
+		button_shadow: `0 ${px(1)} ${px(2)} 0 ${shadow(20, 14)}`,
+		button_hover_highlight: `inset 0 ${px(1)} 0 0 ${highlight(20, 14)}`,
+		button_hover_shadow: `0 ${px(1)} ${px(3)} 0 ${shadow(25, 18)}`,
+		button_active_highlight: `inset 0 ${px(1)} 0 0 ${color_mix("white", 35)}`,
+		button_active_shadow: `0 ${px(1)} ${px(3)} 0 ${color_mix("black", 35)}`,
+		widget_highlight: `inset 0 ${px(1)} 0 0 ${highlight(12)}`,
+		widget_shadow: `0 ${px(1)} ${px(2)} 0 ${shadow(17, 12)}`,
+		trough_inset: `inset 0 ${px(1)} ${px(2)} 0 ${shadow(15, 10)}, inset 0 ${px(-1)} 0 0 ${highlight(5, 4)}`,
+		progress_highlight: `inset 0 ${px(1)} 0 0 ${highlight(20, 14)}`,
+		progress_shadow: `0 ${px(1)} ${px(1)} 0 ${shadow(20, 14)}`,
+		slider_highlight: `inset 0 ${px(1)} 0 0 ${highlight(30, 22)}`,
 	}
 }
 
@@ -39,6 +57,7 @@ function calculate_neumorphic_effects(
 ): neumorphic_effects {
 	const shadows = neumorphic_shadows(is_dark_mode, fg_color, scale)
 	if (enabled) return shadows
+
 	const flat = Object.keys(shadows).map((name) => [name, "0 0 0 0 transparent"])
 	return Object.fromEntries(flat) as neumorphic_effects
 }
@@ -78,27 +97,20 @@ type layout_vars = {
 	screen_corner_radius: number
 }
 
-function color_mix(color: string, opacity_percent: number): string {
-	return `color-mix(in srgb, ${color} ${opacity_percent}%, transparent)`
-}
-
 function darken_hex_color(hex_color: string): string {
-	const hex_match = hex_color.match(/^#([0-9a-f]{6})$/i)
-	if (!hex_match) return hex_color
+	if (!hex_color_pattern.test(hex_color)) return hex_color
 
-	const hex = hex_match[1]
+	const hex = hex_color.slice(1)
 	const r = parseInt(hex.substring(0, 2), 16)
 	const g = parseInt(hex.substring(2, 4), 16)
 	const b = parseInt(hex.substring(4, 6), 16)
-	const darken = (channel: number) => Math.round(channel * 0.96)
-	const to_hex = (channel: number) => channel.toString(16).padStart(2, "0")
 
-	return `#${[r, g, b].map(darken).map(to_hex).join("")}`
+	const darken = (channel: number) => Math.round(channel * 0.96)
+	return `#${[r, g, b].map(darken).map(hex_byte).join("")}`
 }
 
 function shadow_color(enabled: boolean, is_dark_mode: boolean): string {
 	if (!enabled) return "transparent"
-
 	return is_dark_mode ? "rgba(0, 0, 0, 0.6)" : "rgba(0, 0, 0, 0.4)"
 }
 
@@ -112,13 +124,13 @@ function compute_palette(is_dark_mode: boolean): palette {
 		transparency > 0
 			? color_mix(base_bg, Math.round(100 - effective_transparency))
 			: base_bg
+
 	const primary_bg = colors.primary.bg.peek()
 	const widget_base = colors.widget.peek()
 	const widget_opacity = theme.widget.opacity.peek()
 	const border_base = colors.border.peek()
 	const border_opacity = theme.border.opacity.peek()
 	const fg = colors.fg.peek()
-
 	return {
 		bg,
 		fg,
@@ -149,21 +161,23 @@ function compute_layout(): layout_vars {
 	const theme = options.theme
 	const scale = options.scale.peek() / 100
 	const radius = theme.roundness.peek() * scale
-	const font_desc = FontDescription.from_string(options.font.peek())
-	const base_font_size = Math.round(font_desc.get_size() / SCALE) || 11
 
+	const font = parse_font(options.font.peek())
 	return {
 		padding: theme.padding.peek() * scale,
 		spacing: theme.spacing.peek() * scale,
 		radius,
 		transition_duration: options.transition.duration.peek(),
 		border_width: theme.border.width.peek() * scale,
-		font_size: Math.max(1, Math.round(base_font_size * scale)),
-		icon_size: Math.max(8, Math.round(16 * scale)),
+		font_size: Math.max(1, Math.round(font.size * scale)),
+		icon_size: default_icon_size(scale),
 		scale,
-		font_name: font_desc.get_family() || "Sans",
-		screen_corner_radius:
-			radius * options.hyprland.gaps.peek() * options.bar.corners.peek() * 0.01,
+		font_name: font.family,
+		screen_corner_radius: screen_corner_radius(
+			radius,
+			options.hyprland.gaps.peek(),
+			options.bar.corners.peek(),
+		),
 	}
 }
 
@@ -276,8 +290,8 @@ export function build_runtime_css(): string {
 		palette.fg,
 		layout.scale,
 	)
+
 	const definitions = build_gtk_color_definitions(palette)
 	const properties = build_custom_properties(palette, layout, neu)
-
-	return `${definitions}\n\n* {\n${properties}\n}\n`
+	return `${definitions}\n\n:root {\n${properties}\n}\n`
 }

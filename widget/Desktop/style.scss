@@ -1,5 +1,8 @@
 @use "../../style/base" as *;
 
+$icon-foreground: #ffffff;
+$detail-color: fg-alpha(62%);
+
 window#desktop {
 	.desktop-container {
 		padding: 0;
@@ -37,12 +40,11 @@ window#desktop {
 
 			&:hover {
 				background: var(--hover-bg);
-				box-shadow: inset 0 0 0 1px
-					color-mix(in srgb, var(--fg) 15%, transparent);
+				box-shadow: inset 0 0 0 1px fg-alpha(15%);
 			}
 
 			&.selected {
-				background: color-mix(in srgb, var(--fg) 10%, transparent);
+				background: fg-alpha(10%);
 				box-shadow: none;
 
 				.desktop-icon-label {
@@ -74,7 +76,7 @@ window#desktop {
 			}
 
 			.desktop-icon-inner {
-				padding: calc(6px * var(--scale, 1));
+				padding: calc(3px * var(--scale, 1));
 				border-radius: inherit;
 
 				image {
@@ -87,7 +89,7 @@ window#desktop {
 				}
 
 				.desktop-shortcut-emblem {
-					color: #ffffff;
+					color: $icon-foreground;
 					margin: 0 0 calc(2px * var(--scale, 1)) calc(2px * var(--scale, 1));
 					-gtk-icon-shadow:
 						0 1px 2px rgba(0, 0, 0, 0.95),
@@ -96,18 +98,18 @@ window#desktop {
 
 				.desktop-icon-preview {
 					border-radius: calc(14px * var(--scale, 1));
-					box-shadow: inset 0 0 0 1px
-						color-mix(in srgb, var(--fg) 16%, transparent);
+					box-shadow: inset 0 0 0 1px fg-alpha(16%);
 				}
 			}
 
 			.desktop-icon-label {
 				min-width: 0;
-				color: #ffffff;
+				color: $icon-foreground;
 				text-shadow:
 					0 1px 3px rgba(0, 0, 0, 0.7),
 					0 0 3px rgba(0, 0, 0, 0.5);
 				font-weight: 500;
+				line-height: 1.2em;
 				padding: calc(1px * var(--scale, 1)) calc(6px * var(--scale, 1));
 				border-radius: calc(var(--radius) * 0.75);
 				background: transparent;
@@ -120,7 +122,7 @@ window#desktop {
 					min-width: 0;
 					min-height: 0;
 					background: transparent;
-					color: #ffffff;
+					color: $icon-foreground;
 					padding: 0;
 					border-radius: 0;
 					box-shadow: none;
@@ -148,23 +150,21 @@ window#desktop-context-menu {
 		box-shadow: 0 0 5px 0 var(--shadow-color);
 		border-radius: calc(var(--popover-radius) / 2);
 		padding: calc(var(--padding) / 2);
-		min-width: calc(180px * var(--scale, 1));
+		min-width: calc($menu-width * var(--scale, 1));
 
 		button {
 			@extend %flat-button;
-			padding: calc(var(--padding) * 0.8);
+			padding: $menu-action-padding;
 		}
 
 		label.shortcut {
-			color: color-mix(in srgb, var(--fg) 60%, transparent);
+			color: fg-alpha(60%);
 			font-size: 0.9em;
 			margin-left: calc(var(--spacing) / 2);
 		}
 
 		separator {
-			margin: calc(var(--radius) / 2);
-			min-height: 1px;
-			background-color: color-mix(in srgb, var(--fg) 20%, transparent);
+			@include menu-separator;
 		}
 	}
 }
@@ -184,7 +184,7 @@ window.desktop-open-with {
 
 			&:disabled {
 				background: var(--widget-bg);
-				color: color-mix(in srgb, var(--fg) 45%, transparent);
+				color: fg-alpha(45%);
 			}
 		}
 	}
@@ -198,21 +198,19 @@ window.desktop-open-with {
 
 		entry.search {
 			> image {
-				all: unset;
-				color: color-mix(in srgb, var(--fg) 60%, transparent);
-				-gtk-icon-size: var(--icon-size);
-				margin-right: calc(var(--spacing) / 2);
+				@include entry-icon;
 			}
 		}
 
 		.app-list {
-			> *:not(:last-child) {
+			> *:not(:last-child),
+			> .app-rows > *:not(:last-child) {
 				margin-bottom: calc(var(--spacing) / 4);
 			}
 
 			label.section {
 				font-weight: 700;
-				color: color-mix(in srgb, var(--fg) 75%, transparent);
+				color: fg-alpha(75%);
 				margin: calc(var(--spacing) / 2) 0;
 			}
 
@@ -234,10 +232,10 @@ window.desktop-open-with {
 
 		.always-row {
 			padding-top: var(--padding);
-			border-top: 1px solid var(--border-color);
+			border-top: $dialog-divider;
 
 			label.detail {
-				color: color-mix(in srgb, var(--fg) 62%, transparent);
+				color: $detail-color;
 				font-size: 0.9em;
 			}
 		}
@@ -302,7 +300,7 @@ window.desktop-launcher-creator {
 	}
 
 	.option-detail {
-		color: color-mix(in srgb, var(--fg) 62%, transparent);
+		color: $detail-color;
 		font-size: 0.9em;
 		font-weight: 400;
 	}
@@ -331,7 +329,7 @@ window.desktop-launcher-creator {
 
 	.actions {
 		padding: var(--padding);
-		border-top: 1px solid var(--border-color);
+		border-top: $dialog-divider;
 	}
 
 	.actions > button:not(:last-child) {
@@ -339,7 +337,7 @@ window.desktop-launcher-creator {
 	}
 
 	.actions button {
-		padding: calc(var(--padding) * 0.8) var(--padding);
+		padding: $menu-action-padding var(--padding);
 	}
 
 	.actions button.suggested-action {
@@ -348,7 +346,7 @@ window.desktop-launcher-creator {
 
 		&:disabled {
 			background: var(--widget-bg);
-			color: color-mix(in srgb, var(--fg) 45%, transparent);
+			color: fg-alpha(45%);
 		}
 	}
 
@@ -357,26 +355,7 @@ window.desktop-launcher-creator {
 	}
 
 	.selector-content {
-		padding: var(--padding);
-	}
-
-	.selector-content > *:not(:last-child) {
-		margin-bottom: var(--spacing);
-	}
-
-	entry.selector-search {
-		> image {
-			all: unset;
-			color: color-mix(in srgb, var(--fg) 60%, transparent);
-			-gtk-icon-size: var(--icon-size);
-			margin-right: calc(var(--spacing) / 2);
-		}
-	}
-
-	.selector-results-surface {
-		background-color: var(--widget-bg);
-		border: var(--border);
-		border-radius: var(--radius);
+		@include selector-content;
 	}
 
 	.application-list {
@@ -426,17 +405,7 @@ window.desktop-launcher-creator {
 			border-bottom: var(--border);
 		}
 
-		&:first-child {
-			border-radius: var(--radius) var(--radius) 0 0;
-		}
-
-		&:last-child {
-			border-radius: 0 0 var(--radius) var(--radius);
-		}
-
-		&:first-child:last-child {
-			border-radius: var(--radius);
-		}
+		@include rounded-ends;
 
 		&:hover {
 			background-color: var(--hover-bg);
@@ -454,7 +423,7 @@ window.desktop-launcher-creator {
 
 	.selector-actions {
 		padding: var(--padding);
-		border-top: 1px solid var(--border-color);
+		border-top: $dialog-divider;
 	}
 
 	.selector-actions > button:not(:last-child) {

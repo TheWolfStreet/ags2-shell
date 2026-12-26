@@ -1,69 +1,42 @@
 import { Gtk } from "ags/gtk4"
-import { execAsync } from "ags/process"
-
-import { Accessor, createBinding, For, With } from "ags"
+import { type Accessor, createComputed, createBinding, For, With } from "ags"
 
 import AstalWp from "gi://AstalWp"
+import GLib from "gi://GLib"
 import Pango from "gi://Pango"
 
-import { Arrow, Menu, SettingsButton } from "./MenuControls"
-
 import icons, { substitute_icon_name } from "$lib/icons"
-import { notify_missing_programs } from "$lib/notifications"
-import { attempt_async, log_error } from "$lib/result"
-import type { maybe_accessor } from "$lib/ui"
+import { notify_missing_programs } from "$lib/notification_daemon"
+import { launch_program } from "$lib/app_launch"
+import { log_error } from "$lib/result"
+import { clamp_unit } from "$lib/clamp_unit"
+import type { maybe_accessor } from "$lib/gtk"
 
-const audio = AstalWp.get_default()
+import { Arrow, Menu, SettingsRow } from "./SubmenuControls"
+
 const { CENTER, END } = Gtk.Align
 const { VERTICAL } = Gtk.Orientation
 const { EllipsizeMode } = Pango
-const { STREAM_OUTPUT_AUDIO, AUDIO_SINK } = AstalWp.MediaClass
 
-async function open_audio_settings() {
-	if (!notify_missing_programs("pavucontrol")) return
-	log_error(
-		await attempt_async(() => execAsync(["pavucontrol"])),
-		"audio.settings: Failed to open pavucontrol",
-	)
-}
+const audio = AstalWp.get_default()
+const app_mixer_name = "app-mixer"
+const device_selector_name = "device-selector"
 
-function media_nodes(media_class: AstalWp.MediaClass) {
-	return createBinding(audio, "nodes").as((nodes) =>
-		(nodes ?? []).filter((node) => node.get_media_class() === media_class),
-	)
-}
-
-function AudioMenu({
-	name,
-	title,
-	iconName: icon_name,
-	children,
-}: {
-	name: string
-	title: string
-	iconName: string
-	children: JSX.Element
-}) {
-	return (
-		<Menu name={name} title={title} iconName={icon_name}>
-			<box orientation={VERTICAL}>
-				<box orientation={VERTICAL}>{children}</box>
-				<Gtk.Separator />
-				<SettingsButton callback={() => void open_audio_settings()} />
-			</box>
-		</Menu>
-	)
-}
+const playback = audio.get_audio()
+const speaker_list = createBinding(playback, "speakers")
+const stream_list = createBinding(playback, "streams")
+const speakers = speaker_list.as((value) => value ?? [])
+const streams = stream_list.as((value) => value ?? [])
 
 export namespace Audio {
 	export function AppMixer() {
 		return (
 			<AudioMenu
-				name="app-mixer"
+				name={app_mixer_name}
+				icon_name={icons.audio.mixer}
 				title="App Mixer"
-				iconName={icons.audio.mixer}
 			>
-				<For each={media_nodes(STREAM_OUTPUT_AUDIO)}>
+				<For each={streams}>
 					{(stream: AstalWp.Node) => <MixerEntry node={stream} />}
 				</For>
 			</AudioMenu>
@@ -71,16 +44,13 @@ export namespace Audio {
 	}
 
 	export function SinkSelector() {
-		const sinks = media_nodes(AUDIO_SINK).as((nodes) =>
-			nodes.filter((node) => node instanceof AstalWp.Endpoint),
-		)
 		return (
 			<AudioMenu
-				name="device-selector"
+				name={device_selector_name}
+				icon_name={icons.audio.devices}
 				title="Device Selector"
-				iconName={icons.audio.devices}
 			>
-				<For each={sinks}>
+				<For each={speakers}>
 					{(endpoint: AstalWp.Endpoint) => <SinkEntry endpoint={endpoint} />}
 				</For>
 			</AudioMenu>
@@ -89,20 +59,20 @@ export namespace Audio {
 
 	export namespace State {
 		export function Speaker() {
-			return <Endpoint binding={createBinding(audio, "defaultSpeaker")} />
+			return <Endpoint endpoint={createBinding(audio, "defaultSpeaker")} />
 		}
 
 		export function Microphone() {
-			return <Endpoint binding={createBinding(audio, "defaultMicrophone")} />
+			return <Endpoint endpoint={createBinding(audio, "defaultMicrophone")} />
 		}
 
 		function Endpoint({
-			binding,
+			endpoint,
 		}: {
-			binding: Accessor<AstalWp.Endpoint | null>
+			endpoint: Accessor<AstalWp.Endpoint | null>
 		}) {
 			return (
-				<With value={binding}>
+				<With value={endpoint}>
 					{(endpoint: AstalWp.Endpoint | null) => {
 						if (!endpoint) return <box visible={false} />
 						return (
@@ -120,20 +90,17 @@ export namespace Audio {
 	export namespace Sliders {
 		export function Volume() {
 			const speaker = createBinding(audio, "defaultSpeaker")
-			const has_sink = media_nodes(AUDIO_SINK).as((sinks) => sinks.length > 0)
-			const has_stream = media_nodes(STREAM_OUTPUT_AUDIO).as(
-				(streams) => streams.length > 0,
-			)
-
+			const has_sink = speakers.as((sinks) => sinks.length > 0)
+			const has_stream = streams.as((streams) => streams.length > 0)
 			return (
 				<box>
 					<ControlUnit device={speaker} />
 					<box class="volume" valign={CENTER} visible={has_sink}>
-						<Arrow name="device-selector" tooltipText="Device Selector" />
+						<Arrow name={device_selector_name} tooltip_text="Device Selector" />
 						<Arrow
-							name="app-mixer"
+							name={app_mixer_name}
 							visible={has_stream}
-							tooltipText="App Mixer"
+							tooltip_text="App Mixer"
 						/>
 					</box>
 				</box>
@@ -141,19 +108,24 @@ export namespace Audio {
 		}
 
 		export function Microphone() {
-			const has_devices = createBinding(audio, "devices").as(
-				(devices) => (devices?.length ?? 0) > 0,
-			)
 			const mic = createBinding(audio, "defaultMicrophone")
-			return <ControlUnit device={mic} show={has_devices} />
+			const inputs = createBinding(playback, "microphones")
+			const available = createComputed(() => {
+				const current = mic()
+				if (!current) return false
+
+				const id = createBinding(current, "id")()
+				return inputs()?.some((input) => input.id === id) ?? false
+			})
+			return <ControlUnit device={mic} visible={available} />
 		}
 
 		function ControlUnit({
 			device,
-			show = true,
+			visible = true,
 		}: {
 			device: Accessor<AstalWp.Node | null>
-			show?: maybe_accessor<boolean>
+			visible?: maybe_accessor<boolean>
 		}) {
 			return (
 				<With value={device}>
@@ -164,9 +136,8 @@ export namespace Audio {
 						const volume_tooltip = volume.as(
 							(level) => `Volume: ${Math.floor((level ?? 0) * 100)}%`,
 						)
-
 						return (
-							<box class="control-unit" visible={show}>
+							<box class="control-unit" visible={visible}>
 								<button
 									valign={CENTER}
 									onClicked={() => node.set_mute(!node.get_mute())}
@@ -184,7 +155,8 @@ export namespace Audio {
 									class={createBinding(node, "mute").as((muted) =>
 										muted ? "muted" : "",
 									)}
-									onChangeValue={({ value }) => {
+									onChangeValue={(_slider, _scroll, proposed) => {
+										const value = clamp_unit(proposed)
 										node.set_volume(value)
 										node.set_mute(false)
 									}}
@@ -219,8 +191,9 @@ export namespace Audio {
 						hexpand
 						drawValue={false}
 						value={createBinding(node, "volume")}
-						onChangeValue={({ value }) => {
-							node.volume = value
+						onChangeValue={(_slider, _scroll, proposed) => {
+							const value = clamp_unit(proposed)
+							node.set_volume(value)
 						}}
 					/>
 				</box>
@@ -229,10 +202,7 @@ export namespace Audio {
 	}
 
 	function SinkEntry({ endpoint }: { endpoint: AstalWp.Endpoint }) {
-		const is_default_speaker = createBinding(audio, "defaultSpeaker").as(
-			(speaker) => speaker === endpoint,
-		)
-
+		const is_default_speaker = createBinding(endpoint, "isDefault")
 		return (
 			<button hexpand onClicked={() => endpoint.set_is_default(true)}>
 				<box class="sink-item horizontal">
@@ -262,4 +232,39 @@ export namespace Audio {
 			</button>
 		)
 	}
+}
+
+async function open_audio_settings() {
+	const path = GLib.find_program_in_path("pavucontrol")
+	if (!path) {
+		notify_missing_programs("pavucontrol")
+		return
+	}
+
+	log_error(
+		await launch_program([path]),
+		"audio.settings: Failed to open pavucontrol",
+	)
+}
+
+function AudioMenu({
+	name,
+	title,
+	icon_name,
+	children,
+}: {
+	name: string
+	title: string
+	icon_name: string
+	children: JSX.Element
+}) {
+	return (
+		<Menu name={name} icon_name={icon_name} title={title}>
+			<box orientation={VERTICAL}>
+				<box orientation={VERTICAL}>{children}</box>
+				<Gtk.Separator />
+				<SettingsRow on_clicked={() => void open_audio_settings()} />
+			</box>
+		</Menu>
+	)
 }

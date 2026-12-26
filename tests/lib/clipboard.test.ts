@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+
 import { load_module } from "../load_module.ts"
 
 type fake_process = {
@@ -21,17 +22,22 @@ async function load({
 	const processes: fake_process[] = []
 	const deadlines: Array<() => void> = []
 	const cancelled_deadlines: number[] = []
+
 	class SubprocessLauncher {
 		flags: number
 		stdin_path: string | null = null
+
 		constructor({ flags }: { flags: number }) {
 			this.flags = flags
 		}
+
 		set_stdin_file_path(path: string) {
 			this.stdin_path = path
 		}
+
 		spawnv(args: string[]) {
 			if (spawn_error) throw spawn_error
+
 			const process: fake_process & Record<string, unknown> = {
 				args,
 				flags: this.flags,
@@ -58,6 +64,7 @@ async function load({
 			return process
 		}
 	}
+
 	const imports = {
 		"gi://Gio": {
 			default: {
@@ -65,6 +72,7 @@ async function load({
 				SubprocessFlags: { NONE: 0, STDIN_PIPE: 1 },
 				Cancellable: class {
 					process: fake_process | null = null
+
 					cancel() {
 						if (this.process) this.process.cancelled = true
 					}
@@ -79,7 +87,15 @@ async function load({
 			},
 		},
 	}
-	const module = await load_module("lib/clipboard.ts", imports)
+
+	const commands = await load_module("lib/subprocess.ts", {
+		...imports,
+		"gi://GLib": { default: { find_program_in_path: () => null } },
+	})
+	const module = await load_module("lib/clipboard.ts", {
+		...imports,
+		"$lib/subprocess": commands,
+	})
 	return {
 		copy_to_clipboard: module.copy_to_clipboard,
 		processes,
@@ -96,6 +112,7 @@ test("text is piped to a detached wl-copy whose own exit decides the result", as
 	assert.deepEqual(copy.args, ["setsid", "wl-copy"])
 	assert.equal(copy.flags, 1)
 	assert.equal(copy.input, "#abcdef")
+
 	copy.finish()
 	assert.deepEqual(await pending, { ok: true, value: undefined })
 })
@@ -112,6 +129,7 @@ test("files are fed from disk with their MIME type and no forking setsid", async
 	assert.equal(copy.flags, 0)
 	assert.equal(copy.stdin_path, "/tmp/shot.png")
 	assert.equal(copy.input, null)
+
 	copy.finish()
 	assert.equal((await pending).ok, true)
 })
@@ -150,6 +168,7 @@ test("a failed wl-copy exchange is reported with its cause", async () => {
 	const pending = copy_to_clipboard("text")
 	processes[0].finish()
 	assert.deepEqual(await pending, { ok: false, err: finish_error })
+	assert.equal(processes[0].forced, false)
 })
 
 test("a finished exchange disarms its deadline before reporting", async () => {
@@ -158,6 +177,7 @@ test("a finished exchange disarms its deadline before reporting", async () => {
 	})
 	const pending = copy_to_clipboard("text")
 	assert.deepEqual(cancelled_deadlines, [])
+
 	processes[0].finish()
 	assert.deepEqual(cancelled_deadlines, [0])
 	assert.equal((await pending).ok, false)

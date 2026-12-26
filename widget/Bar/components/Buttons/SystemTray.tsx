@@ -17,8 +17,10 @@ import { hyprland, hyprland_command } from "$lib/hyprland"
 import { lua_string } from "$lib/lua"
 import { attempt, log_error, ok, type result } from "$lib/result"
 
-import options from "$shell/options"
+import options, { bar_on_top } from "$shell/options"
+
 import { bar_thickness } from "widget/shared/PopupWindow"
+
 import { create_tray_menu_popover } from "./tray_menu"
 
 const tray = AstalTray.get_default()
@@ -26,8 +28,9 @@ const xembed_bridge_class = "xembedsniproxy"
 const wine_menu_half_width = 60
 
 function is_tray_item_visible(item: AstalTray.TrayItem) {
+	const title = createBinding(item, "title")()
 	return (
-		!options.bar.systray.ignore().includes(createBinding(item, "title")()) &&
+		!options.bar.systray.ignore().includes(title) &&
 		!!createBinding(item, "gicon")()
 	)
 }
@@ -83,6 +86,7 @@ function about_to_show(item: AstalTray.TrayItem, done: () => void) {
 		done()
 		return
 	}
+
 	call_tray(
 		address,
 		"com.canonical.dbusmenu",
@@ -97,14 +101,17 @@ function about_to_show(item: AstalTray.TrayItem, done: () => void) {
 
 type point = { x: number; y: number }
 
+const minimum_gap_px = 8
+
 function popover_gap() {
 	const spacing_pt = options.theme.spacing.peek() * (options.scale.peek() / 100)
-	return Math.max(8, Math.round((spacing_pt * 4) / 3))
+	return Math.max(minimum_gap_px, Math.round((spacing_pt * 4) / 3))
 }
 
 function center_x(anchor: Gtk.Widget, origin: number, fallback: number) {
 	const root = anchor.get_root()
 	if (!root) return fallback
+
 	const middle = new Graphene.Point({ x: anchor.get_width() / 2, y: 0 })
 	const [placed, at] = anchor.compute_point(root, middle)
 	return placed ? origin + Math.round(at.x) : fallback
@@ -120,10 +127,11 @@ function edge_below(anchor: Gtk.Widget): point {
 	const cursor = hyprland.get_cursor_position()
 	const monitor = anchor_monitor(anchor)
 	if (!monitor) return { x: cursor.x, y: cursor.y }
+
 	const { x, y, height } = monitor.get_geometry()
 	const center = center_x(anchor, x, cursor.x)
 	const offset = bar_thickness.peek() + popover_gap()
-	if (options.bar.position.peek() === "top-center")
+	if (bar_on_top(options.bar.position.peek()))
 		return { x: center, y: y + offset }
 	return { x: center, y: y + height - offset }
 }
@@ -153,6 +161,7 @@ function owner_pid(bus_name: string): Promise<result<number>> {
 async function owned_by_bridge(bus_name: string) {
 	const pid = await owner_pid(bus_name)
 	if (!pid.ok) return false
+
 	const name = attempt(() =>
 		new TextDecoder()
 			.decode(GLib.file_get_contents(`/proc/${pid.value}/comm`)[1])
@@ -167,6 +176,7 @@ async function click_point(
 ): Promise<point> {
 	const edge = edge_below(anchor)
 	if (!(await owned_by_bridge(bus_name))) return edge
+
 	const at = { x: edge.x - wine_menu_half_width, y: edge.y }
 	const window = lua_string(`class:^(${xembed_bridge_class})$`)
 	const moved = await hyprland_command(
@@ -186,6 +196,7 @@ async function forward_click(
 		console.warn("tray: Invalid item address")
 		return
 	}
+
 	const { x, y } = await click_point(anchor, address.bus_name)
 	call_tray(
 		address,
@@ -223,6 +234,7 @@ function TrayItem({
 	theme_revision: Accessor<number>
 }) {
 	const visible = createComputed(() => is_tray_item_visible(item))
+
 	const { popover, ensure_built } = create_tray_menu_popover(item)
 	let pending = false
 	let active = true
@@ -230,31 +242,31 @@ function TrayItem({
 		active = false
 	})
 
-	const can_open = () => !!item.menuModel && visible.peek()
+	function can_open() {
+		return !!item.menuModel && visible.peek()
+	}
 
-	const open_menu = () => {
+	function open_menu() {
 		if (!can_open() || pending) return
+
 		pending = true
 		about_to_show(item, () => {
 			if (!active) return
+
 			pending = false
 			if (!can_open()) return
+
 			ensure_built()
 			popover.popup()
 		})
 	}
 
-	const primary_click = (button: Gtk.Widget) => {
-		if (item.menuModel) {
-			open_menu()
-			return
-		}
-		void forward_click(item, "Activate", button)
-	}
-
-	const secondary_click = (button: Gtk.Widget | null) => {
+	function click(
+		method: "Activate" | "ContextMenu",
+		button: Gtk.Widget | null,
+	) {
 		if (item.menuModel) open_menu()
-		else if (button) void forward_click(item, "ContextMenu", button)
+		else if (button) void forward_click(item, method, button)
 	}
 
 	return (
@@ -263,13 +275,13 @@ function TrayItem({
 			visible={visible}
 			valign={Gtk.Align.CENTER}
 			halign={Gtk.Align.CENTER}
-			$={(self) => popover.set_parent(self)}
 			tooltipText={createBinding(item, "tooltipText")}
-			onClicked={primary_click}
+			onClicked={(self) => click("Activate", self)}
+			$={(self) => popover.set_parent(self)}
 		>
 			<Gtk.GestureClick
 				button={Gdk.BUTTON_SECONDARY}
-				onPressed={(gesture) => secondary_click(gesture.get_widget())}
+				onPressed={(gesture) => click("ContextMenu", gesture.get_widget())}
 			/>
 			<image gicon={themed_icon(item, theme, theme_revision)} useFallback />
 		</button>
@@ -278,7 +290,8 @@ function TrayItem({
 
 export function SystemTray() {
 	const tray_items = createBinding(tray, "items")
-	const items = createComputed(() => tray_items().filter(is_tray_item_visible))
+	const visible = createComputed(() => tray_items().some(is_tray_item_visible))
+
 	const display = Gdk.Display.get_default()
 	const theme = display ? Gtk.IconTheme.get_for_display(display) : null
 	const [theme_revision, set_theme_revision] = createState(0)
@@ -288,9 +301,8 @@ export function SystemTray() {
 	onCleanup(() => {
 		if (theme_handler) theme?.disconnect(theme_handler)
 	})
-
 	return (
-		<box visible={items.as((value) => value.length > 0)}>
+		<box visible={visible}>
 			<For each={tray_items}>
 				{(item) => (
 					<TrayItem item={item} theme={theme} theme_revision={theme_revision} />

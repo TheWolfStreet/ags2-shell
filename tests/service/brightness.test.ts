@@ -1,11 +1,10 @@
 import assert from "node:assert/strict"
-import test, { mock } from "node:test"
+import test from "node:test"
+
 import * as result from "../../lib/result.ts"
-import { ok } from "../../lib/result.ts"
 import { load_module } from "../load_module.ts"
 import {
 	tick,
-	with_hyprland_command,
 	immediate_debounce,
 	flush_ticks,
 	gobject_stub,
@@ -13,23 +12,19 @@ import {
 
 const logged: unknown[][] = []
 
-test.beforeEach(() => {
+test.beforeEach((t) => {
+	assert.ok("mock" in t)
 	logged.length = 0
-	mock.method(console, "error", (...args: unknown[]) => logged.push(args))
+	t.mock.method(console, "error", (...args: unknown[]) => logged.push(args))
 })
-
-test.afterEach(() => mock.restoreAll())
-
-async function settle() {
-	await flush_ticks({ turns: 8 })
-}
 
 type run = (args: string[]) => Promise<result.result<string>> | undefined
 
-async function fixture({
+async function brightness_fixture({
 	backlight = true,
 	keyboard = false,
 	external = true,
+	display = "70",
 	display_max = "100",
 	display_read_error = null as Error | null,
 	watch_error = null as Error | null,
@@ -40,16 +35,24 @@ async function fixture({
 	const commands: string[][] = []
 	const watches = new Map()
 	const notifications: { name: string; initialized: boolean }[] = []
-	const timers: { kind: string; callback: () => void }[] = []
+	const timers: {
+		kind: string
+		ms: number
+		active: boolean
+		callback: () => void
+	}[] = []
 	const signals = new Map()
 	const enumerated: string[] = []
 	const reads: string[] = []
-	const files = { display: "70", keyboard: "1", error: null as Error | null }
+	const files = { display, keyboard: "1", error: null as Error | null }
+	const deferred: Promise<string>[] = []
+
 	function sysfs_names(path: string) {
 		if (path.endsWith("backlight")) return backlight ? ["intel_backlight"] : []
 		if (keyboard) return ["input0::kbd_backlight", "input0::capslock"]
 		return ["input0::capslock"]
 	}
+
 	const imports = {
 		"ags/gobject": gobject_stub((name, object) =>
 			notifications.push({ name, initialized: object.initialized }),
@@ -57,6 +60,8 @@ async function fixture({
 		"ags/file": {
 			readFileAsync: (path) => {
 				reads.push(path)
+				if (deferred.length) return deferred.shift()!
+
 				const maximum = path.endsWith("max_brightness")
 				if (files.error && !maximum) return Promise.reject(files.error)
 				if (path.includes("/leds/"))
@@ -71,13 +76,29 @@ async function fixture({
 			},
 		},
 		"$lib/time": {
+			retry_delay_ms: (failures: number) => 5000 * 3 ** failures,
 			idle: (callback) => {
-				timers.push({ kind: "idle", callback })
-				return { cancel() {} }
+				const timer = { kind: "idle", ms: 0, active: true, callback }
+				timers.push(timer)
+				return {
+					cancel: () => {
+						timer.active = false
+					},
+				}
 			},
-			timeout: (_delay, callback) => {
-				timers.push({ kind: "timeout", callback })
-				return { cancel() {} }
+			timeout: (ms, callback) => {
+				const timer = { kind: "timeout", ms, active: true, callback }
+				timer.callback = () => {
+					if (!timer.active) return
+					timer.active = false
+					callback()
+				}
+				timers.push(timer)
+				return {
+					cancel: () => {
+						timer.active = false
+					},
+				}
 			},
 			debounce: immediate_debounce,
 		},
@@ -89,6 +110,7 @@ async function fixture({
 						enumerate_children: () => {
 							enumerated.push(path)
 							if (enumerate_error) throw enumerate_error
+
 							const names = sysfs_names(path)
 							return {
 								next_file: () => {
@@ -102,36 +124,33 @@ async function fixture({
 				},
 			},
 		},
-		"gi://GLib": {
-			default: {
-				find_program_in_path: (name) =>
-					name === "ddcutil" && external ? name : null,
-			},
-		},
-		"$lib/hyprland": with_hyprland_command({
+		"$lib/hyprland": {
 			hyprland: {
 				connect: (name, callback) => {
 					signals.set(name, callback)
 					return signals.size
 				},
-				disconnect() {},
 			},
-		}),
-		"$lib/commands": {
+		},
+		"$lib/subprocess": {
+			has_program: (name) => name === "ddcutil" && external,
 			run_command: async (args) => {
 				commands.push(args)
 				const custom = run(args)
 				if (custom) return custom
 				if (args[1] === "detect")
-					return ok(
+					return result.ok(
 						"Display 1\nDRM connector: DP-1\n\nDisplay 2\nDRM connector: HDMI-A-1",
 					)
 				if (args[1] === "getvcp")
-					return ok(args.at(-1) === "1" ? "VCP 10 C 30 100" : "VCP 10 C 70 100")
-				return ok("")
+					return result.ok(
+						args.at(-1) === "1" ? "VCP 10 C 30 100" : "VCP 10 C 70 100",
+					)
+				return result.ok("")
 			},
 		},
 	}
+
 	const namespace = await load_module("service/brightness.ts", imports)
 	if (wait_for_init) await tick()
 	return {
@@ -145,24 +164,26 @@ async function fixture({
 		enumerated,
 		reads,
 		files,
+		deferred,
 		set_keyboard_raw: (value) => {
 			files.keyboard = value
 		},
 		discover: async () => {
 			timers.find((timer) => timer.kind === "idle")!.callback()
-			await settle()
+			await flush_ticks({ turns: 8 })
 		},
 	}
 }
 
 test("external discovery reads unequal brightness without writing; explicit slider writes both endpoints", async () => {
-	const state = await fixture()
+	const state = await brightness_fixture()
 	assert.equal(
-		state.service.displayAvailable,
+		state.service.display_available,
 		true,
 		JSON.stringify([logged, state.enumerated, state.reads]),
 	)
 	assert.equal(state.service.display, 0.7, JSON.stringify(logged))
+
 	await state.discover()
 	assert.equal(state.service.display, 0.7)
 	assert.deepEqual(
@@ -173,6 +194,7 @@ test("external discovery reads unequal brightness without writing; explicit slid
 		state.commands.filter((args) => args[0] === "brightnessctl"),
 		[],
 	)
+
 	const result = await state.service.set_display(0.5)
 	assert.equal(result.value, "applied")
 	assert.deepEqual(
@@ -185,31 +207,51 @@ test("external discovery reads unequal brightness without writing; explicit slid
 		state.commands.filter((args) => args[0] === "brightnessctl"),
 		[["brightnessctl", "-d", "intel_backlight", "set", "50%", "-q"]],
 	)
+
 	state.signals.get("monitor-added")()
-	await settle()
+	await flush_ticks({ turns: 8 })
 	assert.equal(state.commands.filter((args) => args[1] === "setvcp").length, 2)
 })
 
-test("external-only startup and hotplug observe distinct values without synchronizing them", async () => {
-	const state = await fixture({ backlight: false })
-	await state.discover()
-	assert.equal(state.service.initialized, true)
-	assert.equal(state.service.display, 0.3)
-	state.signals.get("monitor-added")()
-	await settle()
-	assert.equal(state.commands.filter((args) => args[1] === "setvcp").length, 0)
-	const applied = await state.service.set_display(0.6)
-	assert.equal(applied.value, "applied")
-	assert.deepEqual(
-		state.commands
-			.filter((args) => args[1] === "setvcp")
-			.map((args) => args[3]),
-		["60", "60"],
-	)
+test("external discovery is silent until a user adjustment, with or without a keyboard backlight", async () => {
+	for (const keyboard of [false, true]) {
+		const state = await brightness_fixture({ backlight: false, keyboard })
+		const display_notifications = () =>
+			state.notifications
+				.filter((event) => event.name === "display")
+				.map((event) => event.initialized)
+		assert.equal(state.service.initialized, keyboard)
+		assert.deepEqual(display_notifications(), [false])
+
+		state.notifications.length = 0
+		await state.discover()
+		assert.equal(state.service.initialized, true)
+		assert.equal(state.service.display, 0.3)
+		assert.deepEqual(display_notifications(), [false])
+
+		state.signals.get("monitor-added")()
+		await flush_ticks({ turns: 8 })
+		assert.deepEqual(display_notifications(), [false])
+		assert.equal(
+			state.commands.filter((args) => args[1] === "setvcp").length,
+			0,
+		)
+
+		const applied = await state.service.set_display(0.6)
+		assert.equal(applied.value, "applied")
+		assert.equal(state.service.display, 0.6)
+		assert.deepEqual(display_notifications(), [false, true])
+		assert.deepEqual(
+			state.commands
+				.filter((args) => args[1] === "setvcp")
+				.map((args) => args[3]),
+			["60", "60"],
+		)
+	}
 })
 
 test("keyboard-only device initializes without startup OSD and later keyboard changes notify", async () => {
-	const state = await fixture({
+	const state = await brightness_fixture({
 		backlight: false,
 		keyboard: true,
 		external: false,
@@ -219,7 +261,7 @@ test("keyboard-only device initializes without startup OSD and later keyboard ch
 		true,
 		JSON.stringify([logged, state.enumerated, state.reads]),
 	)
-	assert.equal(state.service.displayAvailable, false)
+	assert.equal(state.service.display_available, false)
 	assert.equal(state.service.kbd, 1 / 3)
 	assert.deepEqual(
 		state.notifications
@@ -227,6 +269,7 @@ test("keyboard-only device initializes without startup OSD and later keyboard ch
 			.map((event) => event.initialized),
 		[false],
 	)
+
 	const path = "/sys/class/leds/input0::kbd_backlight/brightness"
 	state.set_keyboard_raw("2")
 	state.watches.get(path)(path)
@@ -242,7 +285,7 @@ test("keyboard-only device initializes without startup OSD and later keyboard ch
 })
 
 test("brief DDC output parses current and maximum", async () => {
-	const { parse_ddc_brightness } = (await fixture()).namespace
+	const { parse_ddc_brightness } = (await brightness_fixture()).namespace
 	assert.deepEqual(parse_ddc_brightness("VCP 10 C 50 100"), {
 		current: 50,
 		maximum: 100,
@@ -261,7 +304,7 @@ test("brief DDC output parses current and maximum", async () => {
 })
 
 test("percent writes use each display maximum and clamp invalid input", async () => {
-	const { brightness_target } = (await fixture()).namespace
+	const { brightness_target } = (await brightness_fixture()).namespace
 	assert.equal(brightness_target(0.5, 255), 128)
 	assert.equal(brightness_target(0.5, 100), 50)
 	assert.equal(brightness_target(1.3, 255), 255)
@@ -271,8 +314,8 @@ test("percent writes use each display maximum and clamp invalid input", async ()
 })
 
 test("invalid sysfs maximum disables the display with the reason", async () => {
-	const state = await fixture({ external: false, display_max: "0" })
-	assert.equal(state.service.displayAvailable, false)
+	const state = await brightness_fixture({ external: false, display_max: "0" })
+	assert.equal(state.service.display_available, false)
 	const reported = logged.find(
 		([tag]) => tag === "brightness.init: Failed to read display brightness",
 	)
@@ -285,8 +328,11 @@ test("invalid sysfs maximum disables the display with the reason", async () => {
 
 test("failed sysfs read disables the display with the read error", async () => {
 	const failure = new Error("permission denied")
-	const state = await fixture({ external: false, display_read_error: failure })
-	assert.equal(state.service.displayAvailable, false)
+	const state = await brightness_fixture({
+		external: false,
+		display_read_error: failure,
+	})
+	assert.equal(state.service.display_available, false)
 	const reported = logged.find(
 		([tag]) => tag === "brightness.init: Failed to read display brightness",
 	)
@@ -302,15 +348,16 @@ function display_events(state) {
 }
 
 test("external sysfs changes update the display only while no write is pending", async () => {
-	const state = await fixture({ external: false })
+	const state = await brightness_fixture({ external: false })
 	const before = display_events(state)
 	state.files.display = "40"
 	state.watches.get(display_path)(display_path)
-	await settle()
+	await flush_ticks({ turns: 8 })
 	assert.equal(state.service.display, 0.4)
 	assert.equal(display_events(state), before + 1)
+
 	state.watches.get(display_path)(display_path)
-	await settle()
+	await flush_ticks({ turns: 8 })
 	assert.equal(display_events(state), before + 1)
 	assert.equal((await state.service.set_display(0.4)).value, "applied")
 	assert.deepEqual(
@@ -320,19 +367,24 @@ test("external sysfs changes update the display only while no write is pending",
 })
 
 test("failed device reads and watches are logged with their device", async () => {
-	const state = await fixture({ keyboard: true, external: false })
+	const state = await brightness_fixture({ keyboard: true, external: false })
 	const failure = new Error("gone")
 	state.files.error = failure
 	state.watches.get(display_path)(display_path)
 	state.watches.get(keyboard_path)(keyboard_path)
-	await settle()
+	await flush_ticks({ turns: 8 })
 	assert.deepEqual(logged, [
 		["brightness.monitor: Failed to read display brightness", failure],
 		["brightness.monitor: Failed to read keyboard brightness", failure],
 	])
+
 	logged.length = 0
 	const refused = new Error("inotify")
-	await fixture({ keyboard: true, external: false, watch_error: refused })
+	await brightness_fixture({
+		keyboard: true,
+		external: false,
+		watch_error: refused,
+	})
 	assert.deepEqual(logged, [
 		["brightness.monitor: Failed to watch display", refused],
 		["brightness.monitor: Failed to watch keyboard", refused],
@@ -340,7 +392,7 @@ test("failed device reads and watches are logged with their device", async () =>
 })
 
 test("keyboard changes ignore unreadable values", async () => {
-	const state = await fixture({
+	const state = await brightness_fixture({
 		backlight: false,
 		keyboard: true,
 		external: false,
@@ -348,21 +400,22 @@ test("keyboard changes ignore unreadable values", async () => {
 	const before = state.notifications.length
 	state.set_keyboard_raw("nan")
 	state.watches.get(keyboard_path)(keyboard_path)
-	await settle()
+	await flush_ticks({ turns: 8 })
+
 	state.set_keyboard_raw("1")
 	state.watches.get(keyboard_path)(keyboard_path)
-	await settle()
+	await flush_ticks({ turns: 8 })
 	assert.equal(state.notifications.length, before)
 	assert.equal(state.service.kbd, 1 / 3)
 })
 
 test("detection skips internal panels and duplicate displays", async () => {
-	const state = await fixture({
+	const state = await brightness_fixture({
 		backlight: false,
 		run: (args) => {
 			if (args[1] !== "detect") return undefined
 			return Promise.resolve(
-				ok(
+				result.ok(
 					"Display 1\nDRM connector: card1-eDP-1\n\nDisplay 2\nDRM connector: card1-LVDS-1\n\n  Display 3\n   DRM connector: card1-DP-2\n\n\nInvalid display\nDRM connector: DP-3\n\nDisplay 4\nDRM connector: card1-DP-3\n\nDisplay 4\nDRM connector: card1-DP-3",
 				),
 			)
@@ -376,13 +429,13 @@ test("detection skips internal panels and duplicate displays", async () => {
 		["3", "4"],
 	)
 	assert.equal(state.service.display, 0.7)
-	assert.equal(state.service.displayAvailable, true)
+	assert.equal(state.service.display_available, true)
 })
 
 test("a failed detection is logged and retried later", async () => {
 	const failure = new Error("i2c busy")
 	let fail = true
-	const state = await fixture({
+	const state = await brightness_fixture({
 		backlight: false,
 		run: (args) => {
 			if (args[1] === "detect" && fail)
@@ -394,20 +447,22 @@ test("a failed detection is logged and retried later", async () => {
 	assert.deepEqual(logged, [
 		["brightness.ddc.detect: Failed to detect external displays", failure],
 	])
-	assert.equal(state.service.displayAvailable, false)
+	assert.equal(state.service.display_available, false)
+
 	const retry = state.timers.filter((timer) => timer.kind === "timeout")
 	assert.equal(retry.length, 1)
+
 	fail = false
 	retry[0].callback()
-	await settle()
-	assert.equal(state.service.displayAvailable, true)
+	await flush_ticks({ turns: 8 })
+	assert.equal(state.service.display_available, true)
 	assert.equal(state.service.display, 0.3)
 })
 
 test("an unreadable display keeps its previous state and schedules a retry", async () => {
 	const failure = new Error("no reply")
 	let fail = false
-	const state = await fixture({
+	const state = await brightness_fixture({
 		backlight: false,
 		run: (args) => {
 			if (args[1] === "getvcp" && args.at(-1) === "2" && fail)
@@ -420,10 +475,11 @@ test("an unreadable display keeps its previous state and schedules a retry", asy
 		state.timers.filter((timer) => timer.kind === "timeout").length,
 		0,
 	)
+
 	await state.service.set_display(0.5)
 	fail = true
 	state.signals.get("monitor-added")()
-	await settle()
+	await flush_ticks({ turns: 8 })
 	assert.deepEqual(logged, [
 		["brightness.ddc.read: Failed to read display 2", failure],
 	])
@@ -431,6 +487,7 @@ test("an unreadable display keeps its previous state and schedules a retry", asy
 		state.timers.filter((timer) => timer.kind === "timeout").length,
 		1,
 	)
+
 	state.commands.length = 0
 	await state.service.set_display(0.5)
 	assert.deepEqual(
@@ -439,6 +496,7 @@ test("an unreadable display keeps its previous state and schedules a retry", asy
 			.map((args) => args.at(-2)),
 		["1"],
 	)
+
 	state.commands.length = 0
 	await state.service.set_display(0.6)
 	assert.deepEqual(
@@ -451,26 +509,40 @@ test("an unreadable display keeps its previous state and schedules a retry", asy
 
 test("a rescan of already available displays keeps the slider value", async () => {
 	let first_reading = "VCP 10 C 30 100"
-	const state = await fixture({
+	const readings: string[] = []
+	const state = await brightness_fixture({
 		backlight: false,
 		run: (args) => {
-			if (args[1] === "getvcp" && args.at(-1) === "1")
-				return Promise.resolve(ok(first_reading))
+			if (args[1] === "getvcp" && args.at(-1) === "1") {
+				readings.push(first_reading)
+				return Promise.resolve(result.ok(first_reading))
+			}
 			return undefined
 		},
 	})
 	await state.discover()
 	assert.equal(state.service.display, 0.3)
+
 	first_reading = "VCP 10 C 80 100"
 	state.signals.get("monitor-added")()
-	await settle()
+	await flush_ticks({ turns: 8 })
+	assert.deepEqual(readings, ["VCP 10 C 30 100", "VCP 10 C 80 100"])
 	assert.equal(state.service.display, 0.3)
+
+	state.commands.length = 0
+	assert.equal((await state.service.set_display(0.8)).value, "applied")
+	assert.deepEqual(
+		state.commands
+			.filter((args) => args[1] === "setvcp")
+			.map((args) => args.at(-2)),
+		["2"],
+	)
 })
 
 test("a failed write reports every failing device and shows the applied level", async () => {
 	const failure = new Error("brightnessctl failed")
 	const ddc_failure = new Error("setvcp failed")
-	const state = await fixture({
+	const state = await brightness_fixture({
 		run: (args) => {
 			if (args[0] === "brightnessctl")
 				return Promise.resolve(result.err(failure))
@@ -493,16 +565,19 @@ test("a failed write reports every failing device and shows the applied level", 
 	assert.equal(display_events(state), before + 2)
 })
 
-test("a newer slider value supersedes a queued one and finalize stops pending writes", async () => {
+test("a newer slider value supersedes a queued one and later writes still apply", async () => {
 	const releases: (() => void)[] = []
 	let hold = true
-	const state = await fixture({
+	const state = await brightness_fixture({
 		external: false,
 		run: (args) => {
 			if (args[0] !== "brightnessctl" || !hold) return undefined
-			return new Promise((resolve) => releases.push(() => resolve(ok(""))))
+			return new Promise((resolve) =>
+				releases.push(() => resolve(result.ok(""))),
+			)
 		},
 	})
+
 	const first = state.service.set_display(0.2)
 	const second = state.service.set_display(0.3)
 	let third_done = false
@@ -512,9 +587,11 @@ test("a newer slider value supersedes a queued one and finalize stops pending wr
 	})
 	assert.equal((await first).value, "superseded")
 	assert.equal((await second).value, "superseded")
+
 	releases[0]()
-	await settle()
+	await flush_ticks({ turns: 8 })
 	assert.equal(third_done, false)
+
 	releases[1]()
 	assert.equal((await third).value, "applied")
 	assert.deepEqual(
@@ -523,43 +600,170 @@ test("a newer slider value supersedes a queued one and finalize stops pending wr
 			.map((args) => args[4]),
 		["20%", "40%"],
 	)
+
 	hold = false
-	const stopped = state.service.set_display(0.9)
-	state.service.vfunc_finalize()
-	const outcome = await stopped
-	assert.equal(outcome.ok, false)
-	assert.equal(outcome.err.message, "Brightness service stopped")
+	const outcome = await state.service.set_display(0.9)
+	assert.equal(outcome.value, "applied")
+	assert.equal(state.commands.at(-1)?.[4], "90%")
+})
+
+test("a late sysfs reading cannot undo a successful write", async () => {
+	const state = await brightness_fixture({ external: false })
+	let release
+	state.deferred.push(
+		new Promise((resolve) => {
+			release = resolve
+		}),
+	)
+
+	state.watches.get(display_path)(display_path)
+	await state.service.set_display(0.5)
+	release("20")
+	await tick()
+	assert.equal(state.service.display, 0.5)
+})
+
+test("a device event during the write refreshes the actual rounded level", async () => {
+	let finish, release
+	const state = await brightness_fixture({
+		external: false,
+		display: "7",
+		display_max: "10",
+		run: () => {
+			if (finish) return
+			return new Promise((resolve) => {
+				finish = resolve
+			})
+		},
+	})
+	const written = state.service.set_display(0.33)
+	state.deferred.push(
+		new Promise((resolve) => {
+			release = resolve
+		}),
+	)
+	state.watches.get(display_path)(display_path)
+	state.files.display = "3"
+	finish(result.ok(""))
+	assert.equal((await written).value, "applied")
+	await tick()
+	assert.equal(state.service.display, 0.3)
+	assert.equal(state.reads.filter((path) => path === display_path).length, 3)
+
+	release("2")
+	await tick()
+	assert.equal(state.service.display, 0.3)
+	await state.service.set_display(0.3)
+	assert.equal(state.commands.length, 1)
+})
+
+test("a newer device event supersedes the post-write refresh", async () => {
+	const state = await brightness_fixture({ external: false })
+	const written = state.service.set_display(0.33)
+	state.watches.get(display_path)(display_path)
+	let release
+	state.deferred.push(
+		new Promise((resolve) => {
+			release = resolve
+		}),
+	)
+	await written
+	state.files.display = "40"
+	state.watches.get(display_path)(display_path)
+	await tick()
+	assert.equal(state.service.display, 0.4)
+	release("30")
+	await tick()
+	assert.equal(state.service.display, 0.4)
+})
+
+test("an old failed write does not settle its same-target replacement", async () => {
+	let release
+	const state = await brightness_fixture({
+		external: false,
+		run: (args) => {
+			if (args[0] === "brightnessctl" && !release)
+				return new Promise((resolve) => {
+					release = resolve
+				})
+		},
+	})
+
+	const first = state.service.set_display(0.5)
+	const retry = state.service.set_display(0.501)
+	assert.equal((await first).value, "superseded")
+
+	release(result.err("retry"))
+	assert.equal((await retry).value, "applied")
+})
+
+test("a display write invalidates a pending DDC scan", async () => {
+	let hold = false
+	let release
+	const state = await brightness_fixture({
+		backlight: false,
+		run: (args) => {
+			if (args[1] !== "getvcp" || !hold) return
+			if (!release)
+				return new Promise((resolve) => {
+					release = resolve
+				})
+			return Promise.resolve(result.ok("VCP 10 C 50 100"))
+		},
+	})
+
+	await state.discover()
+	hold = true
+	state.signals.get("monitor-added")()
+	await tick()
+
+	const write = state.service.set_display(0.5)
+	release(result.ok("VCP 10 C 30 100"))
+	await write
+	await flush_ticks({ turns: 8 })
+	await state.service.set_display(0.3)
+	assert.equal(
+		state.commands.filter((args) => args[1] === "setvcp" && args[3] === "30")
+			.length,
+		2,
+	)
 })
 
 test("sysfs changes during a write leave the slider value alone", async () => {
 	let release
-	const state = await fixture({
+	const state = await brightness_fixture({
 		external: false,
 		run: (args) => {
 			if (args[0] !== "brightnessctl") return undefined
 			return new Promise((resolve) => {
-				release = () => resolve(ok(""))
+				release = () => resolve(result.ok(""))
 			})
 		},
 	})
+
 	const written = state.service.set_display(0.5)
 	state.files.display = "20"
 	state.watches.get(display_path)(display_path)
-	await settle()
+	await flush_ticks({ turns: 8 })
 	assert.equal(state.service.display, 0.5)
+
 	release()
 	assert.equal((await written).value, "applied")
 })
 
 test("writes wait for initialization and unknown leds are not keyboards", async () => {
-	const state = await fixture({ external: false, wait_for_init: false })
+	const state = await brightness_fixture({
+		external: false,
+		wait_for_init: false,
+	})
 	const early = await state.service.set_display(0.5)
 	assert.equal(early.ok, false)
 	assert.equal(
 		early.err.message,
 		"No initialized brightness device is available",
 	)
-	await settle()
+
+	await flush_ticks({ turns: 8 })
 	assert.equal((await state.service.set_display(0.5)).value, "applied")
 	assert.equal(
 		state.reads.some((path) => path.includes("capslock")),
@@ -569,21 +773,24 @@ test("writes wait for initialization and unknown leds are not keyboards", async 
 
 test("an unreadable sysfs class is logged and treated as absent", async () => {
 	const failure = new Error("no sysfs")
-	const state = await fixture({ external: false, enumerate_error: failure })
+	const state = await brightness_fixture({
+		external: false,
+		enumerate_error: failure,
+	})
 	assert.deepEqual(logged, [
 		["brightness.devices: Failed to enumerate /sys/class/backlight", failure],
 		["brightness.devices: Failed to enumerate /sys/class/leds", failure],
 	])
-	assert.equal(state.service.displayAvailable, false)
+	assert.equal(state.service.display_available, false)
 	assert.equal(state.service.initialized, false)
 })
 
 test("malformed DDC readings are reported per display", async () => {
-	const state = await fixture({
+	const state = await brightness_fixture({
 		backlight: false,
 		run: (args) => {
 			if (args[1] === "getvcp" && args.at(-1) === "2")
-				return Promise.resolve(ok("VCP 10 ERR"))
+				return Promise.resolve(result.ok("VCP 10 ERR"))
 			return undefined
 		},
 	})
@@ -599,24 +806,25 @@ test("malformed DDC readings are reported per display", async () => {
 
 test("hotplug while reading restarts detection before reading further displays", async () => {
 	let release: (() => void) | null | undefined = null
-	const state = await fixture({
+	const state = await brightness_fixture({
 		backlight: false,
 		run: (args) => {
 			if (args[1] !== "getvcp" || args.at(-1) !== "1" || release !== undefined)
 				return undefined
 			return new Promise((resolve) => {
-				release = () => resolve(ok("VCP 10 C 30 100"))
+				release = () => resolve(result.ok("VCP 10 C 30 100"))
 			})
 		},
 	})
+
 	release = undefined
 	state.timers.find((timer) => timer.kind === "idle")!.callback()
-	await settle()
+	await flush_ticks({ turns: 8 })
 	state.signals.get("monitor-added")()
 	const pending = release as unknown as () => void
 	release = null
 	pending()
-	await settle()
+	await flush_ticks({ turns: 8 })
 	assert.deepEqual(
 		state.commands.map((args) => [args[1], args.at(-1)]),
 		[
@@ -632,7 +840,7 @@ test("hotplug while reading restarts detection before reading further displays",
 test("a successful rescan clears the retry so a later failure retries again", async () => {
 	const failure = new Error("no reply")
 	let fail = true
-	const state = await fixture({
+	const state = await brightness_fixture({
 		backlight: false,
 		run: (args) => {
 			if (args[1] === "getvcp" && args.at(-1) === "2" && fail)
@@ -640,27 +848,49 @@ test("a successful rescan clears the retry so a later failure retries again", as
 			return undefined
 		},
 	})
-	const retries = () =>
-		state.timers.filter((timer) => timer.kind === "timeout").length
+	const retries = () => state.timers.filter((timer) => timer.kind === "timeout")
 	await state.discover()
-	assert.equal(retries(), 1)
+	assert.deepEqual(
+		retries().map(({ ms, active }) => [ms, active]),
+		[[5000, true]],
+	)
+
 	fail = false
 	state.signals.get("monitor-added")()
-	await settle()
-	assert.equal(retries(), 1)
+	await flush_ticks({ turns: 8 })
+	assert.deepEqual(
+		retries().map(({ ms, active }) => [ms, active]),
+		[[5000, false]],
+	)
+	const detections = state.commands.filter(
+		(args) => args[1] === "detect",
+	).length
+	retries()[0].callback()
+	await flush_ticks({ turns: 8 })
+	assert.equal(
+		state.commands.filter((args) => args[1] === "detect").length,
+		detections,
+	)
+
 	fail = true
 	state.signals.get("monitor-added")()
-	await settle()
-	assert.equal(retries(), 2)
+	await flush_ticks({ turns: 8 })
+	assert.deepEqual(
+		retries().map(({ ms, active }) => [ms, active]),
+		[
+			[5000, false],
+			[5000, true],
+		],
+	)
 })
 
 test("hotplug during a write refreshes after the write completes", async () => {
 	let release
-	const state = await fixture({
+	const state = await brightness_fixture({
 		run: (args) => {
 			if (args[0] !== "brightnessctl") return undefined
 			return new Promise((resolve) => {
-				release = () => resolve(ok(""))
+				release = () => resolve(result.ok(""))
 			})
 		},
 	})
@@ -670,17 +900,20 @@ test("hotplug during a write refreshes after the write completes", async () => {
 	const detections = () =>
 		state.commands.filter((args) => args[1] === "detect").length
 	assert.equal(detections(), 1)
+
 	state.signals.get("monitor-added")()
-	await settle()
+	await flush_ticks({ turns: 8 })
 	assert.equal(detections(), 1)
+
 	release()
 	assert.equal((await written).value, "applied")
-	await settle()
+
+	await flush_ticks({ turns: 8 })
 	assert.equal(detections(), 2)
 })
 
 test("writes are refused until a device is initialized", async () => {
-	const state = await fixture({ backlight: false, external: false })
+	const state = await brightness_fixture({ backlight: false, external: false })
 	const refused = await state.service.set_display(0.5)
 	assert.equal(refused.ok, false)
 	assert.equal(

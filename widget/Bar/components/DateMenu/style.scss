@@ -1,13 +1,15 @@
 @use "../../../../style/base" as *;
 
+$column-gap: calc(var(--padding) * 1.5);
+
 window#datemenu {
 	box.datemenu {
 		@extend %floating;
 
 		box.notifications {
 			box.notifications-header {
-				margin-bottom: calc(var(--padding) * 1.5);
-				margin-right: calc(var(--padding) * 1.5);
+				margin-bottom: $column-gap;
+				margin-right: $column-gap;
 
 				button {
 					padding: calc(var(--padding) * 0.7) var(--padding);
@@ -19,7 +21,7 @@ window#datemenu {
 			}
 
 			scrolledwindow.notification-scrollable {
-				margin-right: calc(var(--padding) * 1.5);
+				margin-right: $column-gap;
 			}
 
 			box.notification {
@@ -34,7 +36,7 @@ window#datemenu {
 		separator {
 			background-color: var(--popover-border-color);
 			border-radius: var(--radius);
-			margin-right: calc(var(--padding) * 1.5);
+			margin-right: $column-gap;
 		}
 
 		box.clock-box {
@@ -43,7 +45,7 @@ window#datemenu {
 			}
 
 			label.uptime {
-				color: color-mix(in srgb, var(--fg) 80%, transparent);
+				color: fg-alpha(80%);
 				margin-bottom: calc(var(--padding) * 2);
 			}
 		}
@@ -85,7 +87,7 @@ window#datemenu {
 				header {
 					background-color: transparent;
 					border: none;
-					color: color-mix(in srgb, var(--fg) 50%, transparent);
+					color: fg-alpha(50%);
 				}
 
 				label.day-name {
@@ -94,7 +96,7 @@ window#datemenu {
 				}
 
 				label.other-month {
-					color: color-mix(in srgb, var(--fg) 10%, transparent);
+					color: fg-alpha(10%);
 				}
 			}
 		}

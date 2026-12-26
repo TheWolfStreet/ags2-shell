@@ -27,15 +27,14 @@ for name in ags gnim; do
   fi
 done
 
-tsc --ignoreConfig --noCheck --declaration --emitDeclarationOnly --skipLibCheck --strictNullChecks \
-  --target ES2020 --module ES2022 --moduleResolution Bundler \
+declaration_flags=(--ignoreConfig --noCheck --declaration --emitDeclarationOnly --skipLibCheck --strictNullChecks --target ES2020 --module ES2022 --moduleResolution Bundler)
+tsc "${declaration_flags[@]}" \
   --rootDir "$gnim_root" --outDir "$root/@girs/gnim-types" \
   "$gnim_root"/dist/*.ts "$gnim_root"/dist/jsx/*.ts \
   "$gnim_root"/dist/gtk3/*.ts "$gnim_root"/dist/gtk4/*.ts \
   "$gnim_root"/dist/gnome/*.ts "${gir_types[@]}"
 
-tsc --ignoreConfig --noCheck --declaration --emitDeclarationOnly --skipLibCheck --strictNullChecks \
-  --target ES2020 --module ES2022 --moduleResolution Bundler \
+tsc "${declaration_flags[@]}" \
   --rootDir "$ags_root" --outDir "$root/@girs/ags-types" \
   "$ags_root"/lib/*.ts "$ags_root"/lib/gtk4/*.ts "${gir_types[@]}"
 

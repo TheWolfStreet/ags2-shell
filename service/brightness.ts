@@ -1,10 +1,9 @@
 import GObject, { getter, register } from "ags/gobject"
 import { monitorFile, readFileAsync } from "ags/file"
-import { debounce, idle, timeout, type timer } from "$lib/time"
 
 import Gio from "gi://Gio"
-import GLib from "gi://GLib"
 
+import { debounce, idle, retry_delay_ms, timeout, type timer } from "$lib/time"
 import {
 	attempt,
 	attempt_async,
@@ -15,9 +14,11 @@ import {
 	unwrap_or,
 } from "$lib/result"
 import { hyprland } from "$lib/hyprland"
-import { run_command } from "$lib/commands"
+import { has_program, run_command } from "$lib/subprocess"
+import { clamp_unit } from "$lib/clamp_unit"
 
 type ddc_display = { maximum: number; applied: number | null }
+
 type display_scan = {
 	displays: Map<number, ddc_display>
 	first_value: number | null
@@ -37,6 +38,7 @@ export function parse_ddc_brightness(
 ): { current: number; maximum: number } | null {
 	const match = raw.match(/^VCP\s+10\s+C\s+(\d+)\s+(\d+)\s*$/im)
 	if (!match) return null
+
 	const current = Number(match[1])
 	const maximum = Number(match[2])
 	if (!Number.isSafeInteger(current) || !Number.isSafeInteger(maximum))
@@ -45,16 +47,12 @@ export function parse_ddc_brightness(
 	return { current, maximum }
 }
 
-function has_ddcutil() {
-	return GLib.find_program_in_path("ddcutil") !== null
-}
-
 function clamp01(value: number) {
-	return Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0))
+	return clamp_unit(Number.isFinite(value) ? value : 0)
 }
 
-export function brightness_target(percent: number, maximum = 100): number {
-	return Math.round(clamp01(percent) * maximum)
+export function brightness_target(level: number, maximum = 100): number {
+	return Math.round(clamp01(level) * maximum)
 }
 
 function list_children(directory: string): string[] {
@@ -63,6 +61,7 @@ function list_children(directory: string): string[] {
 		Gio.FileQueryInfoFlags.NONE,
 		null,
 	)
+
 	const names: string[] = []
 	try {
 		while (true) {
@@ -103,11 +102,12 @@ async function read_sysfs_level(
 
 	const [max, current] = read.value
 	if (!Number.isFinite(max) || max <= 0 || !Number.isFinite(current))
-		return err(new Error(`Invalid brightness from ${base}`))
+		return err(`Invalid brightness from ${base}`)
 	return ok({ max, current })
 }
 
 let ddc_work: Promise<void> = Promise.resolve()
+
 function run_ddc(args: string[]): Promise<result<string>> {
 	const work = ddc_work.then(() =>
 		run_command(["ddcutil", ...args], { timeout_ms: 20_000 }),
@@ -119,6 +119,7 @@ function run_ddc(args: string[]): Promise<result<string>> {
 function external_display(block: string): number | null {
 	const display = block.match(/^Display\s+(\d+)/m)
 	if (!display) return null
+
 	const connector =
 		block.match(/DRM connector:\s+([^\n]+)/i)?.[1]?.toLowerCase() ?? ""
 	if (connector.includes("edp") || connector.includes("lvds")) return null
@@ -148,20 +149,10 @@ async function read_ddc_brightness(
 		String(display),
 	])
 	if (!read.ok) return read
+
 	const parsed = parse_ddc_brightness(read.value)
 	if (parsed) return ok(parsed)
-	return err(
-		new Error(`Invalid DDC brightness for display ${display}: ${read.value}`),
-	)
-}
-
-async function read_device(
-	path: string,
-	kind: string,
-	apply: (raw: string) => void,
-) {
-	const read = await attempt_async(async () => apply(await readFileAsync(path)))
-	log_error(read, `brightness.monitor: Failed to read ${kind} brightness`)
+	return err(`Invalid DDC brightness for display ${display}: ${read.value}`)
 }
 
 @register()
@@ -179,27 +170,25 @@ class Brightness extends GObject.Object {
 	#keyboard_max = 0
 	#keyboard_value = 0
 
-	#hyprland_signal_ids: number[] = []
-	#device_monitors: Gio.FileMonitor[] = []
-	#external_discovery_idle: timer | null = null
 	#discovery_retry: timer | null = null
 	#retries = 0
 
 	#display_write = debounce(display_write_debounce_ms, () =>
 		this.#flush_display_writes(),
 	)
+
 	#refresh_external = debounce(external_refresh_debounce_ms, () =>
 		this.#refresh_external_displays(),
 	)
+
 	#display_write_in_flight = false
-	#queued_display_target: number | null = null
-	#pending_writes: pending_write[] = []
+	#pending_write: pending_write | null = null
+	#read_revision = { keyboard: 0, display: 0 }
+	#refresh_backlight = false
 	#internal_applied: number | null = null
-	#discovery_revision = 0
 	#discovery_running = false
 	#discovery_requested = false
 	#refresh_after_write = false
-	#finished = false
 	#initialized = false
 
 	constructor() {
@@ -208,24 +197,23 @@ class Brightness extends GObject.Object {
 	}
 
 	async #init() {
-		const result = await attempt_async(async () => {
+		const initialized = await attempt_async(async () => {
 			this.#load_devices()
 			await this.#load_initial_values()
 			this.notify("display")
 			this.notify("kbd")
+
 			this.#watch_devices()
 			this.#watch_hotplug()
 		})
 		log_error(
-			result,
+			initialized,
 			"brightness.init: Failed to initialize brightness service",
 		)
+
 		if (this.#display_device || this.#keyboard_device) this.#initialized = true
-		if (has_ddcutil())
-			this.#external_discovery_idle = idle(() => {
-				this.#external_discovery_idle = null
-				void this.#refresh_external_displays()
-			})
+		if (has_program("ddcutil"))
+			idle(() => void this.#refresh_external_displays())
 	}
 
 	get initialized() {
@@ -237,6 +225,7 @@ class Brightness extends GObject.Object {
 		this.#keyboard_device = first_sysfs_device("/sys/class/leds", (name) =>
 			/(?:kbd_backlight|keyboard.*backlight)/i.test(name),
 		)
+
 		this.#update_display_available()
 	}
 
@@ -245,25 +234,22 @@ class Brightness extends GObject.Object {
 			this.#load_keyboard_value(),
 			this.#load_display_value(),
 		])
+
 		if (!keyboard.ok) {
 			this.#keyboard_device = ""
-			console.error(
-				"brightness.init: Failed to read keyboard brightness",
-				keyboard.err,
-			)
+			log_error(keyboard, "brightness.init: Failed to read keyboard brightness")
 		}
+
 		if (!display.ok) {
 			this.#display_device = ""
 			this.#update_display_available()
-			console.error(
-				"brightness.init: Failed to read display brightness",
-				display.err,
-			)
+			log_error(display, "brightness.init: Failed to read display brightness")
 		}
 	}
 
 	async #load_keyboard_value(): Promise<result<void>> {
 		if (!this.#keyboard_device) return ok(undefined)
+
 		const level = await read_sysfs_level(
 			`/sys/class/leds/${this.#keyboard_device}`,
 		)
@@ -276,6 +262,7 @@ class Brightness extends GObject.Object {
 
 	async #load_display_value(): Promise<result<void>> {
 		if (!this.#display_device) return ok(undefined)
+
 		const level = await read_sysfs_level(
 			`/sys/class/backlight/${this.#display_device}`,
 		)
@@ -287,35 +274,44 @@ class Brightness extends GObject.Object {
 		return ok(undefined)
 	}
 
+	get #display_path() {
+		return `/sys/class/backlight/${this.#display_device}/brightness`
+	}
+
 	#watch_devices() {
-		if (this.#display_device)
-			this.#watch_device(
-				`/sys/class/backlight/${this.#display_device}/brightness`,
-				"display",
-				(raw) => this.#set_display_from_raw(Number(raw)),
-			)
+		if (this.#display_device) this.#watch_device(this.#display_path, "display")
 		if (this.#keyboard_device)
 			this.#watch_device(
 				`/sys/class/leds/${this.#keyboard_device}/brightness`,
 				"keyboard",
-				(raw) => this.#set_keyboard_from_raw(Number(raw)),
 			)
 	}
 
-	#watch_device(path: string, kind: string, apply: (raw: string) => void) {
+	#watch_device(path: string, kind: "display" | "keyboard") {
 		const monitored = attempt(() =>
-			monitorFile(path, (changed) => void read_device(changed, kind, apply)),
+			monitorFile(path, (changed) => void this.#read_device(changed, kind)),
 		)
-		if (log_error(monitored, `brightness.monitor: Failed to watch ${kind}`))
-			this.#device_monitors.push(monitored.value)
+		log_error(monitored, `brightness.monitor: Failed to watch ${kind}`)
+	}
+
+	async #read_device(path: string, kind: "display" | "keyboard") {
+		const revision = ++this.#read_revision[kind]
+		const read = await attempt_async(async () => {
+			const raw = Number(await readFileAsync(path))
+			if (revision !== this.#read_revision[kind]) return
+			if (kind === "display") this.#set_display_from_raw(raw)
+			else this.#set_keyboard_from_raw(raw)
+		})
+		log_error(read, `brightness.monitor: Failed to read ${kind} brightness`)
 	}
 
 	#write_pending() {
-		return this.#queued_display_target !== null || this.#display_write_in_flight
+		return this.#pending_write !== null
 	}
 
 	#show_display_value(value: number) {
 		if (value === this.#display_value) return
+
 		this.#display_value = value
 		this.notify("display")
 	}
@@ -324,6 +320,7 @@ class Brightness extends GObject.Object {
 		const next = clamp01(raw / this.#display_max)
 		this.#internal_applied = Math.round(next * 100)
 		if (this.#write_pending()) return
+
 		this.#show_display_value(next)
 	}
 
@@ -338,12 +335,11 @@ class Brightness extends GObject.Object {
 	}
 
 	#watch_hotplug() {
-		if (!has_ddcutil()) return
+		if (!has_program("ddcutil")) return
+
 		const watched = attempt(() => {
 			for (const signal of ["monitor-added", "monitor-removed"])
-				this.#hyprland_signal_ids.push(
-					hyprland.connect(signal, () => this.#refresh_external.call()),
-				)
+				hyprland.connect(signal, () => this.#refresh_external.call())
 		})
 		log_error(
 			watched,
@@ -364,38 +360,35 @@ class Brightness extends GObject.Object {
 	}
 
 	async #refresh_external_displays() {
-		if (!has_ddcutil() || this.#finished) return
+		if (!has_program("ddcutil")) return
 		if (this.#discovery_running) {
 			this.#discovery_requested = true
 			return
 		}
+
 		this.#discovery_running = true
 		try {
 			do {
 				this.#discovery_requested = false
 				await this.#discover_external_displays()
-			} while (this.#discovery_requested && !this.#finished)
+			} while (this.#discovery_requested)
 		} finally {
 			this.#discovery_running = false
 		}
 	}
 
-	#discovery_stale(revision: number) {
-		if (this.#finished || this.#discovery_requested) return true
-		return revision !== this.#discovery_revision
-	}
-
 	#defer_until_written() {
 		if (!this.#display_write_in_flight) return false
+
 		this.#refresh_after_write = true
 		return true
 	}
 
 	async #discover_external_displays() {
 		if (this.#defer_until_written()) return
-		const revision = ++this.#discovery_revision
+
 		const discovered = await discover_ddc_displays()
-		if (this.#discovery_stale(revision)) return
+		if (this.#discovery_requested) return
 		if (
 			!log_error(
 				discovered,
@@ -405,25 +398,25 @@ class Brightness extends GObject.Object {
 			this.#retry_discovery()
 			return
 		}
-		const scan = await this.#scan_displays(discovered.value, revision)
+
+		const scan = await this.#scan_displays(discovered.value)
 		if (!scan || this.#discovery_requested) return
 		if (this.#defer_until_written()) return
+
 		this.#track_retry(scan.read_failed)
 		this.#adopt_displays(scan)
 	}
 
-	async #scan_displays(
-		displays: number[],
-		revision: number,
-	): Promise<display_scan | null> {
+	async #scan_displays(displays: number[]): Promise<display_scan | null> {
 		const scan: display_scan = {
 			displays: new Map(),
 			first_value: null,
 			read_failed: false,
 		}
+
 		for (const display of new Set(displays)) {
 			const read = await read_ddc_brightness(display)
-			if (this.#discovery_stale(revision)) return null
+			if (this.#discovery_requested) return null
 			if (
 				!log_error(
 					read,
@@ -435,6 +428,7 @@ class Brightness extends GObject.Object {
 				if (previous) scan.displays.set(display, previous)
 				continue
 			}
+
 			const fraction = read.value.current / read.value.maximum
 			scan.displays.set(display, {
 				maximum: read.value.maximum,
@@ -450,6 +444,7 @@ class Brightness extends GObject.Object {
 			this.#retry_discovery()
 			return
 		}
+
 		this.#retries = 0
 		this.#discovery_retry?.cancel()
 		this.#discovery_retry = null
@@ -458,17 +453,26 @@ class Brightness extends GObject.Object {
 	#adopt_displays({ displays, first_value }: display_scan) {
 		const previously_available = this.#display_available
 		this.#external_displays = displays
-		if (displays.size > 0) this.#initialized = true
 		this.#update_display_available()
-		if (this.#display_device || previously_available) return
-		if (first_value === null || this.#write_pending()) return
+
+		if (
+			this.#display_device ||
+			previously_available ||
+			first_value === null ||
+			this.#write_pending()
+		)
+			return
+
+		this.#initialized = false
 		this.#show_display_value(clamp01(first_value))
+		this.#initialized = true
 	}
 
 	#retry_discovery() {
-		if (this.#discovery_retry || this.#retries >= 3 || this.#finished) return
-		const delay = 5000 * 3 ** this.#retries++
-		this.#discovery_retry = timeout(delay, () => {
+		if (this.#discovery_retry || this.#retries >= 3) return
+
+		const delay_ms = retry_delay_ms(this.#retries++)
+		this.#discovery_retry = timeout(delay_ms, () => {
 			this.#discovery_retry = null
 			void this.#refresh_external_displays()
 		})
@@ -477,62 +481,64 @@ class Brightness extends GObject.Object {
 	async #flush_display_writes() {
 		if (this.#display_write_in_flight) return
 
-		const target = this.#queued_display_target
-		if (target === null) return
+		const pending = this.#pending_write
+		if (!pending) return
 
-		this.#queued_display_target = null
 		this.#display_write_in_flight = true
+		if (this.#discovery_running) this.#discovery_requested = true
+
 		try {
-			this.#settle_writes(target, await this.#apply_display_brightness(target))
+			const applied = await this.#apply_display_brightness(pending.target)
+			if (this.#pending_write !== pending) return
+
+			this.#pending_write = null
+			if (this.#unapplied(pending.target)) this.#show_applied_value()
+			pending.resolve(applied.ok ? ok("applied" as const) : applied)
 		} finally {
 			this.#display_write_in_flight = false
 			this.#continue_after_write()
 		}
 	}
 
-	#settle_writes(target: number, applied: result<void>) {
-		const outcome = applied.ok ? ok("applied" as const) : applied
-		for (const pending of this.#pending_writes)
-			if (pending.target === target) pending.resolve(outcome)
-		this.#pending_writes = this.#pending_writes.filter(
-			(pending) => pending.target !== target,
-		)
-	}
-
 	#continue_after_write() {
-		if (this.#finished) return
 		if (this.#refresh_after_write) {
 			this.#refresh_after_write = false
 			this.#refresh_external.call()
 		}
-		if (this.#queued_display_target !== null) void this.#flush_display_writes()
+
+		if (this.#pending_write) {
+			void this.#flush_display_writes()
+		} else if (this.#refresh_backlight) {
+			this.#refresh_backlight = false
+			void this.#read_device(this.#display_path, "display")
+		}
 	}
 
 	async #apply_display_brightness(target: number): Promise<result<void>> {
 		const controlled = this.#has_display_control()
 		const failures: unknown[] = []
+
 		const internal = await this.#write_internal(target)
 		if (!internal.ok) failures.push(internal.err)
+
 		for (const [display, state] of this.#external_displays) {
 			const external = await this.#write_external(display, state, target)
 			if (!external.ok) failures.push(external.err)
 		}
-		if (this.#queued_display_target === null && this.#unapplied(target))
-			this.#show_applied_value()
-		if (!controlled)
-			return err(new Error("No brightness devices are available"))
+
+		if (!controlled) return err("No brightness devices are available")
 		if (failures.length === 0) return ok(undefined)
 		return err(
-			new Error(
-				`Brightness ${target}% failed on ${failures.length} device(s)`,
-				{ cause: failures },
-			),
+			`Brightness ${target}% failed on ${failures.length} device(s)`,
+			failures,
 		)
 	}
 
 	async #write_internal(target: number): Promise<result<unknown>> {
 		if (!this.#display_device || this.#internal_applied === target)
 			return ok(undefined)
+
+		const revision = this.#read_revision.display
 		const written = await run_command([
 			"brightnessctl",
 			"-d",
@@ -545,7 +551,12 @@ class Brightness extends GObject.Object {
 			written,
 			"brightness.write: Failed to set internal display brightness",
 		)
-		if (written.ok) this.#internal_applied = target
+
+		if (written.ok) {
+			this.#refresh_backlight = revision !== this.#read_revision.display
+			this.#read_revision.display++
+			this.#internal_applied = target
+		}
 		return written
 	}
 
@@ -555,6 +566,7 @@ class Brightness extends GObject.Object {
 		target: number,
 	): Promise<result<unknown>> {
 		if (state.applied === target) return ok(undefined)
+
 		const written = await run_ddc([
 			"setvcp",
 			"10",
@@ -567,6 +579,7 @@ class Brightness extends GObject.Object {
 			written,
 			`brightness.ddc.write: Failed to set display ${display} to ${target}%`,
 		)
+
 		if (written.ok) state.applied = target
 		return written
 	}
@@ -583,6 +596,7 @@ class Brightness extends GObject.Object {
 			? this.#internal_applied
 			: this.#external_displays.values().next().value?.applied
 		if (actual == null) return
+
 		this.#display_value = actual / 100
 		this.notify("display")
 	}
@@ -597,50 +611,28 @@ class Brightness extends GObject.Object {
 		return this.#display_value
 	}
 
-	set_display(percent: number): Promise<result<"applied" | "superseded">> {
+	set_display(level: number): Promise<result<"applied" | "superseded">> {
 		if (!this.#display_available || !this.#initialized)
 			return Promise.resolve(
-				err(new Error("No initialized brightness device is available")),
+				err("No initialized brightness device is available"),
 			)
 
-		const value = clamp01(percent)
+		const value = clamp01(level)
 		const target = brightness_target(value)
 
-		for (const pending of this.#pending_writes)
-			pending.resolve(ok("superseded"))
-		this.#pending_writes = []
+		this.#pending_write?.resolve(ok("superseded"))
 		const result = new Promise<result<"applied" | "superseded">>((resolve) => {
-			this.#pending_writes.push({ target, resolve })
+			this.#pending_write = { target, resolve }
 		})
-		this.#queued_display_target = target
+
 		this.#display_write.call()
 		this.#show_display_value(value)
 		return result
 	}
 
 	@getter(Boolean)
-	get displayAvailable() {
+	get display_available() {
 		return this.#display_available
-	}
-
-	vfunc_finalize() {
-		this.#finished = true
-		for (const pending of this.#pending_writes)
-			pending.resolve(err(new Error("Brightness service stopped")))
-		this.#pending_writes = []
-		this.#discovery_revision++
-		this.#external_discovery_idle?.cancel()
-		this.#discovery_retry?.cancel()
-		this.#external_discovery_idle = null
-		this.#display_write.cancel()
-		this.#refresh_external.cancel()
-
-		for (const id of this.#hyprland_signal_ids) hyprland.disconnect(id)
-		this.#hyprland_signal_ids = []
-		for (const monitor of this.#device_monitors) monitor.cancel()
-		this.#device_monitors = []
-
-		super.vfunc_finalize()
 	}
 }
 

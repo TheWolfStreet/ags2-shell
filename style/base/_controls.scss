@@ -1,5 +1,9 @@
 @use "primitives" as *;
 
+$control-padding: calc(var(--padding) * 0.75) var(--padding);
+$scale-thickness: calc(8px * var(--scale, 1));
+$progress-thickness: 0.6em;
+
 button {
 	@extend %outlined-button;
 }
@@ -11,7 +15,6 @@ scale {
 
 	trough,
 	highlight,
-	progress,
 	slider {
 		all: unset;
 	}
@@ -22,16 +25,15 @@ scale {
 		border: var(--border);
 		background-color: var(--widget-bg);
 		box-shadow: var(--neu-trough-inset);
-		min-height: calc(8px * var(--scale, 1));
-		min-width: calc(8px * var(--scale, 1));
+		min-height: $scale-thickness;
+		min-width: $scale-thickness;
 
-		highlight,
-		progress {
+		highlight {
 			transition: none;
 			border-radius: max(calc(var(--radius) - var(--border-width)), 0px);
 			background-image: var(--active-gradient);
-			min-height: calc(8px * var(--scale, 1));
-			min-width: calc(8px * var(--scale, 1));
+			min-height: $scale-thickness;
+			min-width: $scale-thickness;
 			box-shadow: var(--neu-progress-highlight), var(--neu-progress-shadow);
 		}
 	}
@@ -42,8 +44,8 @@ scale {
 		border: var(--border-width) solid transparent;
 		transition: var(--transition);
 		border-radius: var(--radius);
-		min-height: calc(8px * var(--scale, 1));
-		min-width: calc(8px * var(--scale, 1));
+		min-height: $scale-thickness;
+		min-width: $scale-thickness;
 		margin: 0;
 	}
 
@@ -57,20 +59,9 @@ scale {
 	}
 
 	&:disabled {
-		highlight,
-		progress {
-			background-color: color-mix(in srgb, var(--fg) 60%, transparent);
+		highlight {
+			background-color: fg-alpha(60%);
 			background-image: none;
-		}
-	}
-
-	trough:focus {
-		background-color: var(--hover-bg);
-		box-shadow: inset 0 0 0 var(--border-width) var(--primary-bg);
-
-		~ slider {
-			background-color: var(--fg);
-			box-shadow: inset 0 0 0 var(--border-width) var(--primary-bg);
 		}
 	}
 }
@@ -78,7 +69,7 @@ scale {
 switch {
 	all: unset;
 	border-radius: calc(var(--radius) * 2);
-	box-shadow: var(--neu-widget-highlight), var(--neu-widget-shadow);
+	box-shadow: $widget-relief;
 	background-color: var(--widget-bg);
 	padding: calc(var(--padding) / 2.5) calc(var(--padding) / 2);
 
@@ -114,12 +105,9 @@ entry {
 	border-radius: var(--radius);
 	color: var(--fg);
 	background-color: var(--widget-bg);
-	box-shadow:
-		inset 0 0 0 var(--border-width) var(--border-color),
-		var(--neu-widget-highlight),
-		var(--neu-widget-shadow);
+	box-shadow: $inset-border, $widget-relief;
 	min-height: 0;
-	padding: calc(var(--padding) * 0.75) var(--padding);
+	padding: $control-padding;
 
 	> text {
 		all: unset;
@@ -133,25 +121,22 @@ entry {
 }
 
 %setter {
-	box-shadow:
-		inset 0 0 0 var(--border-width) var(--border-color),
-		var(--neu-widget-highlight),
-		var(--neu-widget-shadow);
+	box-shadow: $inset-border, $widget-relief;
 	border-radius: var(--radius);
 	background-color: var(--widget-bg);
 
 	button {
 		border-radius: 0;
 		box-shadow: none;
-		padding: calc(var(--padding) * 0.75) var(--padding);
+		padding: $control-padding;
 		background-color: transparent;
 		min-height: 1em;
 		-gtk-icon-size: 1em;
 
 		&:not(:last-child) {
 			margin-left: calc(var(--padding) / 2);
-			border-right: var(--border-width) solid var(--border-color);
-			border-left: var(--border-width) solid var(--border-color);
+			border-right: $theme-border;
+			border-left: $theme-border;
 		}
 
 		&:last-child {
@@ -198,13 +183,13 @@ spinbutton {
 		all: unset;
 		color: var(--fg);
 		min-height: 1em;
-		padding: calc(var(--padding) * 0.75) var(--padding);
+		padding: $control-padding;
 		border-radius: var(--radius) 0 0 var(--radius);
 
 		&:focus {
 			all: unset;
 			color: var(--fg);
-			padding: calc(var(--padding) * 0.75) var(--padding);
+			padding: $control-padding;
 			border-radius: var(--radius) 0 0 var(--radius);
 		}
 	}
@@ -214,7 +199,7 @@ button.color-setter,
 fontbutton.setting-setter > button.font {
 	min-width: 0;
 	min-height: 0;
-	padding: calc(var(--padding) * 0.75) var(--padding);
+	padding: $control-padding;
 }
 
 button.color-setter {
@@ -222,7 +207,7 @@ button.color-setter {
 		min-width: calc(32px * var(--scale, 1));
 		min-height: calc(16px * var(--scale, 1));
 		border-radius: max(calc(var(--radius) / 4), 1px);
-		box-shadow: inset 0 0 0 var(--border-width) var(--border-color);
+		box-shadow: $inset-border;
 	}
 }
 
@@ -231,7 +216,7 @@ box.enum-setter {
 
 	label {
 		min-height: 1em;
-		padding: calc(var(--padding) * 0.75) var(--padding);
+		padding: $control-padding;
 		border-radius: var(--radius) 0 0 var(--radius);
 	}
 }
@@ -247,8 +232,8 @@ progressbar {
 	trough {
 		border-radius: var(--radius);
 		background-color: var(--widget-bg);
-		min-height: 0.6em;
-		min-width: 0.6em;
+		min-height: $progress-thickness;
+		min-width: $progress-thickness;
 		border: var(--border);
 		box-shadow: var(--neu-trough-inset);
 
@@ -256,14 +241,14 @@ progressbar {
 			transition: none;
 			border-radius: max(calc(var(--radius) - var(--border-width)), 0px);
 			background-image: var(--active-gradient);
-			min-height: 0.6em;
-			min-width: 0.6em;
+			min-height: $progress-thickness;
+			min-width: $progress-thickness;
 			box-shadow: var(--neu-progress-highlight), var(--neu-progress-shadow);
 		}
 	}
 
 	&.muted trough progress {
 		background-image: none;
-		background-color: color-mix(in srgb, var(--fg) 80%, transparent);
+		background-color: fg-alpha(80%);
 	}
 }

@@ -1,10 +1,11 @@
-import type { Accessor } from "ags"
-import { Gtk } from "ags/gtk4"
+import "$lib/app"
 
-import app from "$lib/app"
+import type { Accessor } from "ags"
+import { Gdk, Gtk } from "ags/gtk4"
+
 import env from "$lib/env"
 import icons from "$lib/icons"
-import { choice, create_options, font, icon, range } from "$lib/options"
+import { choice, create_options, font, icon, range } from "$lib/option_schema"
 
 const popup_positions = [
 	"top-left",
@@ -14,11 +15,19 @@ const popup_positions = [
 	"bottom-center",
 	"bottom-right",
 ] as const
+const panel_positions = ["top-center", "bottom-center"] as const
+const horizontal_positions = ["left", "center", "right"] as const
+
+function scale_option() {
+	return range(100, 50, 200)
+}
 
 function default_launcher_icon() {
-	const logo = env.distro.logo
+	const logo = env.logo
 	if (!logo) return icons.ui.search
-	if (!new Gtk.IconTheme({ themeName: app.iconTheme }).has_icon(logo))
+
+	const display = Gdk.Display.get_default()
+	if (!display || !Gtk.IconTheme.get_for_display(display).has_icon(logo))
 		return icons.ui.search
 	return logo
 }
@@ -26,7 +35,7 @@ function default_launcher_icon() {
 const { options, flush } = create_options(
 	{
 		autotheme: false,
-		scale: range(100, 50, 200),
+		scale: scale_option(),
 		font: font("SF Pro Display 11"),
 		transition: {
 			duration: range(200, 0, 2000),
@@ -79,7 +88,7 @@ const { options, flush } = create_options(
 		},
 
 		bar: {
-			position: choice("top-center", ["top-center", "bottom-center"]),
+			position: choice("top-center", panel_positions),
 			transparent: false,
 			corners: range(50, 0, 100),
 
@@ -110,7 +119,7 @@ const { options, flush } = create_options(
 		dock: {
 			mode: choice("static", ["static", "autohide"]),
 			position: choice("bottom-center", ["bottom-center", "center-left"]),
-			scale: range(100, 50, 200),
+			scale: scale_option(),
 			trash: true,
 		},
 
@@ -120,9 +129,9 @@ const { options, flush } = create_options(
 		},
 
 		launcher: {
-			position: choice("top-center", ["top-center", "bottom-center"]),
+			position: choice("top-center", panel_positions),
 			margin: range(40, 0, 1000),
-			scale: range(100, 50, 200),
+			scale: scale_option(),
 			apps: {
 				max: range(6, 0, 1000),
 			},
@@ -133,17 +142,17 @@ const { options, flush } = create_options(
 		},
 
 		overview: {
-			scale: range(100, 50, 200),
+			scale: scale_option(),
 			workspaces: range(7, 0, 16),
 		},
 
 		quicksettings: {
-			position: choice("right", ["left", "center", "right"]),
+			position: choice("right", horizontal_positions),
 			width: range(380, 100, 1200),
 		},
 
 		datemenu: {
-			position: choice("center", ["left", "center", "right"]),
+			position: choice("center", horizontal_positions),
 		},
 
 		powermenu: {
@@ -157,13 +166,13 @@ const { options, flush } = create_options(
 
 		osd: {
 			position: choice("bottom-center", ["center", "bottom-center"]),
-			dismiss: range(1200, 0, 60000),
+			dismiss: range(1200, 0, 60_000),
 		},
 
 		notifications: {
 			position: choice("top-right", popup_positions),
 			blacklist: ["Spotify", "com.spotify.Client"],
-			dismiss: range(3500, 0, 60000),
+			dismiss: range(3500, 0, 60_000),
 		},
 
 		colorpicker: {
@@ -184,20 +193,38 @@ const { options, flush } = create_options(
 			bat_hz: range(60, 1, 1000),
 		},
 	},
-	`${env.paths.cache.base}/options.json`,
+	`${env.paths.cache}/options.json`,
 )
 
 export default options
+
 export { flush as flush_options }
 
 export function scaled(px: number): Accessor<number> {
 	return options.scale.as((scale) => Math.round((px * scale) / 100))
 }
 
-export function ui_scale(): number {
-	return options.scale() / 100
+export function scale_factor(
+	percent: Accessor<number> = options.scale,
+): number {
+	return percent() / 100
 }
 
-export function surface_scale(source: Accessor<number>): number {
-	return source() / 100
+export function shows_favorites(
+	location: string,
+	surface: "dock" | "launcher",
+): boolean {
+	return location === surface || location === "both"
+}
+
+export function bar_on_top(position: string): boolean {
+	return position === "top-center"
+}
+
+export function slide_for_position(
+	position: string,
+): Gtk.RevealerTransitionType {
+	return position.startsWith("bottom")
+		? Gtk.RevealerTransitionType.SLIDE_UP
+		: Gtk.RevealerTransitionType.SLIDE_DOWN
 }

@@ -1,16 +1,20 @@
 import app from "$lib/app"
+
 import { Astal, Gtk } from "ags/gtk4"
-import { type timer, timeout } from "$lib/time"
 import { createState, onCleanup } from "ags"
 
 import AstalWp from "gi://AstalWp"
 
-import { PopupWindow } from "widget/shared/PopupWindow"
+import { type timer, timeout } from "$lib/time"
+import { brightness_icon } from "$lib/icons"
+import { ignore_input } from "$lib/windowing"
+import { clamp_unit } from "$lib/clamp_unit"
 
 import { brightness } from "$service/brightness"
-import { get_brightness_icon } from "$lib/icons"
-import { ignore_input } from "$lib/windowing"
+
 import options, { scaled } from "$shell/options"
+
+import { PopupWindow } from "widget/shared/PopupWindow"
 
 const audio = AstalWp.get_default()
 
@@ -22,22 +26,24 @@ export namespace OSD {
 
 	export function Window() {
 		if (window) return window
+
 		const disconnect_listeners = connect_listeners()
 		onCleanup(() => {
 			hide_timer?.cancel()
-			hide_timer = undefined
+			hide_timer = null
 			disconnect_listeners()
 			window = null
 		})
+
 		window = (
 			<PopupWindow
 				name="state-display"
-				visible={reveal}
-				keymode={NONE}
-				exclusivity={IGNORE}
-				layer={OVERLAY}
 				application={app}
 				layout={options.osd.position}
+				layer={OVERLAY}
+				keymode={NONE}
+				exclusivity={IGNORE}
+				visible={reveal}
 				handle_closing={false}
 				onNotifyVisible={ignore_input}
 				$={ignore_input}
@@ -72,22 +78,24 @@ export namespace OSD {
 	}
 
 	const [reveal, set_reveal] = createState(false)
+
 	const [content, set_content] = createState<osd_content>({
 		icon: "",
 		value: 0,
 		muted: false,
 	})
 
-	let hide_timer: timer | undefined
+	let hide_timer: timer | null = null
+
 	let window: Gtk.Window | null = null
 
 	function fraction(value: number) {
 		if (!Number.isFinite(value)) return 0
-		return Math.max(0, Math.min(1, value))
+		return clamp_unit(value)
 	}
 
-	function show(value: number, icon: string, muted: boolean) {
-		set_content({ value, icon, muted })
+	function show(next_content: osd_content) {
+		set_content(next_content)
 		set_reveal(true)
 
 		hide_timer?.cancel()
@@ -96,82 +104,42 @@ export namespace OSD {
 		})
 	}
 
-	type audio_endpoint = ReturnType<typeof audio.get_default_speaker>
-
-	function watch_endpoint(
-		get_endpoint: () => audio_endpoint,
-		default_changed_signal: string,
-	) {
-		let endpoint: audio_endpoint | null = null
-		let endpoint_handlers: number[] = []
-
-		const disconnect_endpoint = () => {
-			if (endpoint)
-				for (const handler of endpoint_handlers) endpoint.disconnect(handler)
-			endpoint = null
-			endpoint_handlers = []
-		}
-
-		const show_endpoint = () => {
-			if (!endpoint) return
-			show(
-				endpoint.get_volume(),
-				endpoint.get_volume_icon(),
-				endpoint.get_mute(),
-			)
-		}
-
-		const reconnect_endpoint = () => {
-			disconnect_endpoint()
-			endpoint = get_endpoint()
-			if (!endpoint) return
-			endpoint_handlers = [
-				endpoint.connect("notify::volume", show_endpoint),
-				endpoint.connect("notify::mute", show_endpoint),
-			]
-		}
-
-		reconnect_endpoint()
-		const default_handler = audio.connect(
-			default_changed_signal,
-			reconnect_endpoint,
-		)
-
+	function watch_endpoint(endpoint: AstalWp.Endpoint) {
+		const changed = () =>
+			show({
+				value: endpoint.get_volume(),
+				icon: endpoint.get_volume_icon(),
+				muted: endpoint.get_mute(),
+			})
+		const handlers = [
+			endpoint.connect("notify::volume", changed),
+			endpoint.connect("notify::mute", changed),
+		]
 		return () => {
-			audio.disconnect(default_handler)
-			disconnect_endpoint()
+			for (const handler of handlers) endpoint.disconnect(handler)
 		}
 	}
 
-	function watch_brightness(
-		property: "display" | "kbd",
-		kind: "screen" | "keyboard",
-	) {
+	function watch_brightness(kind: "screen" | "keyboard") {
+		const property = kind === "screen" ? "display" : "kbd"
 		const handler = brightness.connect(`notify::${property}`, () => {
 			if (!brightness.initialized) return
+
 			const level = brightness[property]
-			show(level, get_brightness_icon(level, kind), false)
+			show({ value: level, icon: brightness_icon(level, kind), muted: false })
 		})
 		return () => brightness.disconnect(handler)
 	}
 
 	function connect_listeners() {
-		const disconnect_speaker = watch_endpoint(
-			() => audio.get_default_speaker(),
-			"notify::default-speaker",
-		)
-		const disconnect_microphone = watch_endpoint(
-			() => audio.get_default_microphone(),
-			"notify::default-microphone",
-		)
-		const disconnect_display = watch_brightness("display", "screen")
-		const disconnect_keyboard = watch_brightness("kbd", "keyboard")
-
+		const disconnects = [
+			watch_endpoint(audio.get_default_speaker()),
+			watch_endpoint(audio.get_default_microphone()),
+			watch_brightness("screen"),
+			watch_brightness("keyboard"),
+		]
 		return () => {
-			disconnect_speaker()
-			disconnect_microphone()
-			disconnect_display()
-			disconnect_keyboard()
+			for (const disconnect of disconnects) disconnect()
 		}
 	}
 }

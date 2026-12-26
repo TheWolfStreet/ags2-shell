@@ -1,92 +1,57 @@
 import assert from "node:assert/strict"
-import { spawnSync } from "node:child_process"
-import { readFileSync } from "node:fs"
-import test, { mock } from "node:test"
-import ts from "../typescript.ts"
+import test from "node:test"
+
 import { load_module } from "../load_module.ts"
 import {
-	accessor,
-	create_state,
-	nodes,
-	available,
-	xvfb_args,
-	run_cleanups,
-	gobject_registration,
 	capture_timer,
+	available,
+	has_gtk_test_tools,
+	create_jsx,
+	emitter,
+	gnim,
+	make,
+	mount,
+	nodes,
+	measure_component,
+	revealer_transitions,
 	type fake_timer,
-	make as make_node,
 } from "../helpers.ts"
-
-test.afterEach(() => mock.restoreAll())
-
-const source = readFileSync(
-	new URL("../../widget/Bar/components/DateMenu/index.tsx", import.meta.url),
-	"utf8",
-)
-const ast = ts.createSourceFile(
-	"index.tsx",
-	source,
-	ts.ScriptTarget.Latest,
-	true,
-	ts.ScriptKind.TSX,
-)
-const layout = ast.statements.filter(
-	(statement) =>
-		(ts.isClassDeclaration(statement) &&
-			statement.name?.text === "DateMenuColumns") ||
-		(ts.isVariableStatement(statement) &&
-			statement.declarationList.declarations.some(
-				(declaration) =>
-					declaration.name.getText(ast) === "RegisteredDateMenuColumns",
-			)),
-)
-assert.equal(layout.length, 2)
-const implementation = ts.transpileModule(
-	layout.map((statement) => statement.getText(ast)).join("\n"),
-	{
-		compilerOptions: {
-			target: ts.ScriptTarget.ES2022,
-			module: ts.ModuleKind.ESNext,
-		},
-	},
-).outputText
 
 test(
 	"datetime alone determines both equal halves and height under native GTK",
-	{
-		skip: !available("gjs") || !available("xvfb-run"),
-	},
+	{ skip: !has_gtk_test_tools() || !available("ags") },
 	() => {
-		const script = `
-const gi = imports.gi
-gi.versions.Gtk = "4.0"
-gi.versions.Gdk = "4.0"
-const { Gtk, Gdk, GObject, Gsk, Graphene, GLib } = gi
-Gtk.init()
-${implementation}
-const notifications = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL })
-const header = new Gtk.Label({ label: "Notifications" })
-const scroll = new Gtk.ScrolledWindow({ hscrollbar_policy: Gtk.PolicyType.AUTOMATIC, vexpand: true })
-const contents = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL })
-scroll.set_child(contents)
-notifications.append(header)
-notifications.append(scroll)
-const date = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL })
-const clock = new Gtk.Label({ label: "12:45" })
-const calendar = new Gtk.Calendar()
-date.append(clock)
-date.append(calendar)
-const columns = new RegisteredDateMenuColumns()
-columns.set_columns(notifications, new Gtk.Separator({ orientation: Gtk.Orientation.VERTICAL }), date)
-const outer = new Gtk.Box({ css_classes: ["datemenu", "horizontal"] })
-outer.append(columns)
+		const { initial, overflow, grown_font, grown_calendar, render } =
+			measure_component(
+				"DateMenu",
+				["$lib/windowing", "$lib/time"],
+				`export const create_popup_position = (position) => position
+export const Notifications = {
+    pending_count: createState(0)[0],
+    NotificationList: () => jsx(Gtk.Label, { label: "Notifications" }),
+    animate_dismiss_all() {},
+}
+export const on_window_toggle = () => () => {}
+export const interval = () => ({ cancel() {} })
+export default {
+    bar: { position: createState("top-center")[0], date: { format: createState("%a")[0] } },
+    datemenu: { position: createState("center")[0] },
+    transition: { duration: 0 },
+}
+`,
+				`const { window, dispose } = mount()
+const outer = window.get_child()
+const columns = outer.get_first_child()
+const notifications = columns.get_first_child()
+const date = columns.get_last_child()
+const scroll = notifications.get_last_child()
+const scrolled = scroll.get_child()
+const contents = scrolled instanceof Gtk.Viewport ? scrolled.get_child() : scrolled
 const css = new Gtk.CssProvider()
 const rule = "box.datemenu { padding: 8px; border: 1px solid black; }"
-css.load_from_data(rule, rule.length)
+css.load_from_string(rule)
 Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
     Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-const window = new Gtk.Window()
-window.set_child(outer)
 window.present()
 const context = GLib.MainContext.default()
 function flush() { while (context.pending()) context.iteration(false) }
@@ -109,25 +74,21 @@ function sizes() {
         return GLib.SOURCE_CONTINUE
     })
     loop.run()
-    if (!configured) throw new Error("Window did not configure to " + width + "x" + height +
-        "; window " + window.get_width() + "x" + window.get_height() +
-        "; outer " + outer.get_width() + "x" + outer.get_height())
+    if (!configured) throw new Error("Window did not configure to " + width + "x" + height)
     return { width, height, column_width: columns.get_width(), column_height: columns.get_height(),
         left: notifications.get_width(), right: date.get_width(),
         left_height: notifications.get_height(), right_height: date.get_height() }
 }
 const initial = sizes()
 contents.append(new Gtk.Label({ label: "Large text ".repeat(200), wrap: true }))
-contents.append(new Gtk.DrawingArea({ content_width: 1600, content_height: 1400 }))
+contents.append(new Gtk.DrawingArea({ content_height: 1400 }))
 const overflow = sizes()
+const clock = date.get_first_child().get_first_child()
 clock.set_markup("<span size='128000'>12:45</span>")
 const grown_font = sizes()
+const calendar = date.get_last_child().get_first_child()
 calendar.set_size_request(grown_font.right + 100, grown_font.height + 100)
 const grown_calendar = sizes()
-const loop = new GLib.MainLoop(null, false)
-GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => { loop.quit(); return GLib.SOURCE_REMOVE })
-loop.run()
-flush()
 function render_nodes(widget) {
     const snapshot = new Gtk.Snapshot()
     Gtk.WidgetPaintable.new(widget).snapshot(snapshot, widget.get_width(), widget.get_height())
@@ -146,20 +107,13 @@ function render_nodes(widget) {
 const render = { outer: render_nodes(outer), columns: render_nodes(columns), notifications: render_nodes(notifications),
     date: render_nodes(date) }
 print(JSON.stringify({ initial, overflow, grown_font, grown_calendar, render }))
-window.set_child(null)
 outer.remove(columns)
 if (columns.get_first_child() !== null) throw new Error("DateMenu children survived unparenting")
+dispose()
 window.destroy()
-`
-		const run = spawnSync("xvfb-run", xvfb_args("gjs", "-c", script), {
-			encoding: "utf8",
-			timeout: 30000,
-			stdio: ["ignore", "pipe", "pipe"],
-		})
-		assert.equal(run.status, 0, run.stderr)
-		assert.doesNotMatch(run.stderr, /Gtk-(?:WARNING|CRITICAL)|Gjs-CRITICAL/)
-		const { initial, overflow, grown_font, grown_calendar, render } =
-			JSON.parse(run.stdout.trim())
+`,
+			)
+
 		for (const size of [initial, overflow, grown_font, grown_calendar]) {
 			assert.equal(size.left, size.right)
 			assert.equal(size.left + size.right < size.width, true)
@@ -170,155 +124,159 @@ window.destroy()
 			[overflow.width, overflow.height],
 			[initial.width, initial.height],
 		)
-		assert.ok(
-			grown_font.width > initial.width,
-			JSON.stringify({ initial, grown_font }),
-		)
-		assert.ok(
-			grown_font.height > initial.height,
-			JSON.stringify({ initial, grown_font }),
-		)
-		assert.ok(
-			grown_calendar.width > grown_font.width,
-			JSON.stringify({ grown_font, grown_calendar }),
-		)
-		assert.ok(
-			grown_calendar.height > grown_font.height,
-			JSON.stringify({ grown_font, grown_calendar }),
-		)
-		assert.ok(
-			render.date.text > 0 && render.notifications.text > 0,
-			JSON.stringify(render),
-		)
+		assert.ok(grown_font.width > initial.width)
+		assert.ok(grown_font.height > initial.height)
+		assert.ok(grown_calendar.width > grown_font.width)
+		assert.ok(grown_calendar.height > grown_font.height)
+		assert.ok(render.date.text > 0 && render.notifications.text > 0)
 		assert.ok(
 			render.columns.text >= render.date.text + render.notifications.text,
-			JSON.stringify(render),
 		)
-		assert.ok(render.outer.text >= render.columns.text, JSON.stringify(render))
-		console.log(
-			JSON.stringify({ initial, overflow, grown_font, grown_calendar, render }),
-		)
+		assert.ok(render.outer.text >= render.columns.text)
 	},
 )
 
-test("default center follows the bar edge, not the screen center", () => {
-	const namespace = ast.statements.find(
-		(statement) =>
-			ts.isModuleDeclaration(statement) && statement.name.text === "DateMenu",
-	)
-	const window = namespace.body.statements.find(
-		(statement) =>
-			ts.isFunctionDeclaration(statement) && statement.name?.text === "Window",
-	)
-	assert.ok(window)
-	let popup
-	function find_popup(node) {
-		if (
-			ts.isJsxOpeningElement(node) &&
-			node.tagName.getText(ast) === "PopupWindow"
-		)
-			popup = node
-		ts.forEachChild(node, find_popup)
-	}
-	find_popup(window)
-	assert.ok(popup)
-	const attribute = popup.attributes.properties.find(
-		(property) =>
-			ts.isJsxAttribute(property) && property.name.text === "layout",
-	)
-	assert.ok(attribute && ts.isJsxExpression(attribute.initializer))
-	const call = attribute.initializer.expression
-	assert.ok(ts.isCallExpression(call))
-	assert.equal(call.expression.getText(ast), "create_popup_position")
-	assert.deepEqual(
-		call.arguments.map((argument) => argument.getText(ast)),
-		["options.bar.position", "options.datemenu.position"],
-	)
-	const position_source = readFileSync(
-		new URL("../../widget/shared/PopupWindow.tsx", import.meta.url),
-		"utf8",
-	)
-	const position_ast = ts.createSourceFile(
-		"PopupWindow.tsx",
-		position_source,
-		ts.ScriptTarget.Latest,
-		true,
-	)
-	const function_node = position_ast.statements.find(
-		(statement) =>
-			ts.isFunctionDeclaration(statement) &&
-			statement.name?.text === "create_popup_position",
-	)
-	assert.ok(function_node)
-	const compiled = ts.transpileModule(
-		function_node.getText(position_ast).replace(/^export /, ""),
-		{
-			compilerOptions: { target: ts.ScriptTarget.ES2022 },
-		},
-	).outputText
-	const position = new Function(
-		"createComputed",
-		`${compiled}; return create_popup_position`,
-	)((fn) => fn)
-	for (const bar of ["top-center", "bottom-center"])
-		for (const selected of ["center", "top-center", "bottom-center"])
-			assert.equal(
-				position(
-					() => bar,
-					() => selected,
-				)(),
-				`${bar.split("-")[0]}-center`,
-			)
-})
-
 async function datemenu_fixture() {
-	const [count, set_count] = [
-		{ value: 0 },
-		(value: number) => {
-			count.value = value
-		},
-	]
-	const intervals: fake_timer[] = []
-	const interval = capture_timer(intervals)
-	const cleanups: (() => void)[] = []
-	let toggle
+	let day = 1
+	let toggle: ((visible: boolean) => void) | null = null
 	let uptime_text = "3725.4 9000.1"
 	let dismiss_all = 0
-	const make = (type, props: Record<string, any> = {}) => {
-		if (typeof type === "function") return type(props)
-		return {
-			...make_node(type, props),
-			set_parent() {},
-		}
+	const intervals: fake_timer[] = []
+	const [count, set_count] = gnim.createState(0)
+	const [bar_position, set_bar_position] = gnim.createState("top-center")
+	const [popup_position, set_popup_position] = gnim.createState("center")
+	const options = {
+		bar: {
+			position: bar_position,
+			date: { format: gnim.createState("%a")[0] },
+		},
+		datemenu: { position: popup_position },
+		transition: { duration: 0 },
 	}
+	const gtk = {
+		Align: { START: 1, END: 2, CENTER: 3 },
+		PolicyType: { NEVER: 2 },
+		Orientation: { HORIZONTAL: 0, VERTICAL: 1 },
+		RevealerTransitionType: revealer_transitions,
+		EventControllerKey: "key",
+		GestureClick: "click",
+		Revealer: "revealer",
+		Separator: "separator",
+		ScrolledWindow: "scrolled",
+		Calendar: "calendar",
+		Widget: class {
+			type = "columns"
+			children: any[] = []
+			props = { children: this.children }
+			notifications: any
+			date: any
+			separator: any
+			parent: any
+			connections = emitter()
+
+			connect(name, callback) {
+				return this.connections.connect(name, callback)
+			}
+
+			set_parent(parent) {
+				this.parent = parent
+				parent.children.push(this)
+			}
+
+			get_parent() {
+				return this.parent
+			}
+
+			get_first_child() {
+				return this.children[0]
+			}
+		},
+	}
+	class Window {
+		static $gtype = "window"
+		props: Record<string, any> = {}
+		visible = false
+		requested_visible = false
+		revealer: any
+
+		show() {
+			this.vfunc_show()
+		}
+
+		hide() {
+			this.vfunc_hide()
+		}
+
+		vfunc_show() {
+			this.visible = true
+		}
+
+		vfunc_hide() {
+			this.visible = false
+		}
+
+		get_visible() {
+			return this.visible
+		}
+
+		notify() {}
+	}
+	const astal = {
+		Window,
+		WindowAnchor: { TOP: 1, BOTTOM: 2, LEFT: 4, RIGHT: 8 },
+		Keymode: { ON_DEMAND: 2 },
+		Exclusivity: { IGNORE: 2 },
+		Layer: { TOP: 2, OVERLAY: 3 },
+	}
+	const host = (type, props) => {
+		if (type.prototype instanceof Window) {
+			const window = new type()
+			window.visible = props.visible
+			return Object.assign(window, { type: "window" })
+		}
+		return Object.assign(make(type, props), {
+			set_parent(this: Record<string, any>, parent) {
+				this.parent = parent
+				parent.children.push(this)
+			},
+		})
+	}
+	const jsx = create_jsx(host)
+	const imports = {
+		ags: gnim,
+		"ags/gtk4": { Gtk: gtk, Astal: astal, Gdk: { KEY_Escape: 27 } },
+		"ags/gtk4/jsx-runtime": jsx,
+		"ags/gobject": { default: { registerClass: (type) => type } },
+		"gi://Graphene": {
+			default: {
+				Point: class {
+					constructor(_position: object) {}
+				},
+			},
+		},
+		"$shell/options": {
+			default: options,
+			bar_on_top: (position: string) => position.startsWith("top-"),
+		},
+	}
+	const ui = await load_module("lib/gtk.ts", {
+		ags: {},
+		"ags/gtk4": { Gtk: gtk },
+		"gi://Pango": { default: {} },
+	})
+	const popup = await load_module("widget/shared/PopupWindow.tsx", {
+		...imports,
+		"$lib/app": { default: {} },
+		"$lib/gtk": ui,
+	})
 	const { DateMenu } = await load_module(
 		"widget/Bar/components/DateMenu/index.tsx",
 		{
+			...imports,
 			"$lib/app": { default: {} },
-			"ags/gtk4": {
-				Astal: { Exclusivity: { EXCLUSIVE: 2 } },
-				Gtk: {
-					Widget: class {
-						connect() {}
-					},
-					Align: { CENTER: 1 },
-					PolicyType: { NEVER: 2 },
-					Orientation: { VERTICAL: 1, HORIZONTAL: 0 },
-					Separator: "separator",
-					ScrolledWindow: "scrolled",
-					Calendar: "calendar",
-				},
-			},
-			"ags/gtk4/jsx-runtime": { jsx: make, jsxs: make },
-			"ags/gobject": gobject_registration,
-			ags: {
-				createComputed: accessor,
-				createState: create_state,
-				onCleanup: (fn) => cleanups.push(fn),
-			},
 			"ags/time": {
 				createPoll: () =>
-					accessor(() => ({ format: (pattern) => `formatted ${pattern}` })),
+					gnim.createState({ format: (pattern) => `formatted ${pattern}` })[0],
 			},
 			"ags/file": {
 				readFile: (path) => {
@@ -327,26 +285,26 @@ async function datemenu_fixture() {
 					return uptime_text
 				},
 			},
-			"gi://GLib": { default: { DateTime: { new_now_local: () => ({}) } } },
-			"gi://Graphene": { default: {} },
-			"gi://Gsk": { default: {} },
-			"widget/shared/Placeholder": {
-				Placeholder: (props) => make("placeholder", props),
-			},
-			"widget/shared/PopupWindow": {
-				create_popup_position: (bar, popup) => `${bar()}|${popup()}`,
-				PopupWindow: (props) => make("popup", props),
-			},
-			"../Notifications": {
-				Notifications: {
-					pending: accessor(() => Array(count.value).fill({})),
-					NotificationList: (props) => make("list", props),
-					animate_dismiss_all: () => {
-						dismiss_all++
-					},
+			"gi://GLib": {
+				default: {
+					DateTime: { new_now_local: () => ({ format: () => String(day) }) },
 				},
 			},
-			"../PanelButton": { PanelButton: (props) => make("panel-button", props) },
+			"gi://Gsk": { default: {} },
+			"widget/shared/Placeholder": {
+				Placeholder: (props) => jsx.jsx("placeholder", props),
+			},
+			"widget/shared/PopupWindow": popup,
+			"../Notifications": {
+				Notifications: {
+					pending_count: count,
+					NotificationList: (props) => jsx.jsx("list", props),
+					animate_dismiss_all: () => dismiss_all++,
+				},
+			},
+			"../PanelButton": {
+				PanelButton: (props) => jsx.jsx("panel-button", props),
+			},
 			"$lib/windowing": {
 				on_window_toggle: (name, callback) => {
 					assert.equal(name, "datemenu")
@@ -358,19 +316,9 @@ async function datemenu_fixture() {
 			},
 			"$lib/time": {
 				interval: (ms, callback) => {
-					const timer = interval(ms, callback)
+					const timer = capture_timer(intervals)(ms, callback)
 					callback()
 					return timer
-				},
-			},
-			"$shell/options": {
-				default: {
-					bar: {
-						position: accessor(() => "top-center"),
-						date: { format: accessor(() => "%a") },
-					},
-					datemenu: { position: accessor(() => "center") },
-					transition: { duration: 0 },
 				},
 			},
 		},
@@ -379,80 +327,140 @@ async function datemenu_fixture() {
 		DateMenu,
 		intervals,
 		set_count,
-		set_uptime: (text) => {
-			uptime_text = text
-		},
-		toggle: (visible) => toggle({ visible }),
+		set_bar_position,
+		set_popup_position,
+		set_uptime: (text: string) => (uptime_text = text),
+		next_day: () => day++,
+		toggle: (visible: boolean) => toggle?.(visible),
 		toggled: () => toggle !== null,
 		dismiss_all: () => dismiss_all,
-		cleanup: () => run_cleanups(cleanups),
 	}
 }
 
-test("the date menu shows the clock and uptime only while open and clears notifications", async () => {
+test("default center follows the bar edge, not the screen center", async () => {
+	const fixture = await datemenu_fixture()
+	const mounted = mount(() => fixture.DateMenu.Window())
+	const revealer = nodes(mounted.tree, "revealer")[0]
+	assert.ok(revealer)
+	const layouts = [
+		["top-center", "center", 1, 3, revealer_transitions.SLIDE_DOWN],
+		["top-center", "bottom-right", 1, 2, revealer_transitions.SLIDE_DOWN],
+		["bottom-center", "center", 2, 3, revealer_transitions.SLIDE_UP],
+		["bottom-center", "top-left", 2, 1, revealer_transitions.SLIDE_UP],
+	]
+	for (const [bar, popup, valign, halign, transition] of layouts) {
+		fixture.set_bar_position(bar)
+		fixture.set_popup_position(popup)
+		assert.equal(revealer.valign, valign)
+		assert.equal(revealer.halign, halign)
+		assert.equal(revealer.transitionType, transition)
+	}
+	mounted.dispose()
+})
+
+test("the calendar follows today across midnight only while today is selected", async () => {
+	const fixture = await datemenu_fixture()
+	const mounted = mount(() => fixture.DateMenu.Window())
+	const columns = nodes(mounted.tree).find((node) => node.date)
+	const calendar = nodes(columns.date, "calendar")[0]
+	let selected = "1"
+	const updates: string[] = []
+	calendar.get_date = () => ({ format: () => selected })
+	calendar.select_day = (date) => {
+		selected = date.format("%F")
+		updates.push(selected)
+	}
+	calendar.emit("map")
+	assert.deepEqual(updates, [])
+	fixture.next_day()
+	calendar.emit("map")
+	assert.deepEqual(updates, ["2"])
+
+	selected = "20"
+	fixture.next_day()
+	calendar.emit("map")
+	assert.equal(selected, "20")
+	selected = "3"
+	fixture.next_day()
+	calendar.emit("map")
+	assert.deepEqual(updates, ["2", "4"])
+	mounted.dispose()
+})
+
+test("the date menu shows the clock and uptime only while open and clears notifications", async (t) => {
 	const errors: unknown[][] = []
-	mock.method(console, "error", (...args) => {
+	t.mock.method(console, "error", (...args) => {
 		if (String(args[0]).startsWith("datemenu")) errors.push(args)
 	})
-	const f = await datemenu_fixture()
-	const button = f.DateMenu.Button()
-	assert.equal(button.props.target_window, "datemenu")
-	assert.equal(button.children[0].props.label(), "formatted %a")
-	const window = f.DateMenu.Window()
-	assert.equal(window.props.name, "datemenu")
-	assert.equal(window.props.attach_to_bar, true)
-	assert.equal(window.props.exclusivity, undefined)
-	assert.equal(window.props.layout, "top-center|center")
-	const columns = window.children[0].children[0]
+	const fixture = await datemenu_fixture()
+	const button = mount(() => fixture.DateMenu.Button())
+	assert.equal(button.tree.target_window, "datemenu")
+	assert.equal(nodes(button.tree, "label")[0].label, "formatted %a")
+
+	const mounted = mount(() => fixture.DateMenu.Window())
+	const window = mounted.tree
+	assert.equal(fixture.intervals.length, 0)
+	assert.equal(window.name, "datemenu")
+	assert.equal(window.exclusivity, 2)
+	const columns = nodes(window).find((node) => node.notifications && node.date)
+	assert.ok(columns)
 	const all = nodes([columns.notifications, columns.date])
-	const clock = all.find((node) => node.props.class === "clock")
-	const uptime = all.find((node) => node.props.class === "uptime")
-	assert.equal(clock.props.label(), "")
-	assert.equal(uptime.props.label(), "uptime: 0:00")
-	f.toggle(true)
-	assert.equal(clock.props.label(), "formatted %H:%M")
-	assert.equal(uptime.props.label(), "uptime: 1:02")
+	const clock = all.find((node) => node.cssClasses?.includes("clock"))
+	const uptime = all.find((node) => node.cssClasses?.includes("uptime"))
+	assert.equal(clock.label, "")
+	assert.equal(uptime.label, "uptime: 0:00")
+
+	fixture.toggle(true)
+	assert.equal(clock.label, "formatted %H:%M")
+	assert.equal(uptime.label, "uptime: 1:02")
 	assert.deepEqual(
-		f.intervals.map((timer) => [timer.ms, timer.cancelled]),
+		fixture.intervals.map((timer) => [timer.ms, timer.cancelled]),
 		[[60_000, false]],
 	)
-	f.set_uptime("36065.0 1")
-	f.intervals[0].callback()
-	assert.equal(uptime.props.label(), "uptime: 10:01")
-	f.set_uptime("garbage")
-	f.intervals[0].callback()
-	assert.equal(uptime.props.label(), "uptime: 10:01")
+
+	fixture.set_uptime("36065.0 1")
+	fixture.intervals[0].callback()
+	assert.equal(uptime.label, "uptime: 10:01")
+
+	fixture.set_uptime("garbage")
+	fixture.intervals[0].callback()
+	assert.equal(uptime.label, "uptime: 10:01")
 	assert.deepEqual(errors, [])
-	f.set_uptime("throw")
-	f.intervals[0].callback()
+
+	fixture.set_uptime("throw")
+	fixture.intervals[0].callback()
 	assert.equal(errors.length, 1)
 	assert.equal(errors[0][0], "datemenu.uptime: Failed to read uptime")
-	assert.equal(uptime.props.label(), "uptime: 10:01")
-	f.toggle(false)
-	assert.equal(clock.props.label(), "")
+	assert.equal(uptime.label, "uptime: 10:01")
+
+	fixture.toggle(false)
+	assert.equal(clock.label, "")
 	assert.deepEqual(
-		f.intervals.map((timer) => timer.cancelled),
+		fixture.intervals.map((timer) => timer.cancelled),
 		[true],
 	)
-	const clear = all.find(
-		(node) => node.type === "button" && node.props.onClicked,
-	)
+
+	const clear = all.find((node) => node.type === "button")
 	const trash = nodes(clear).find((node) => node.type === "image")
 	const placeholder = all.find((node) => node.type === "revealer")
-	assert.equal(clear.props.sensitive(), false)
-	assert.equal(trash.props.iconName(), "user-trash-symbolic")
-	assert.equal(placeholder.props.revealChild(), true)
-	f.set_count(2)
-	assert.equal(clear.props.sensitive(), true)
-	assert.equal(trash.props.iconName(), "user-trash-full-symbolic")
-	assert.equal(placeholder.props.revealChild(), false)
-	clear.props.onClicked()
-	assert.equal(f.dismiss_all(), 1)
+	assert.equal(clear.sensitive, false)
+	assert.equal(trash.iconName, "user-trash-symbolic")
+	assert.equal(placeholder.revealChild, true)
+
+	fixture.set_count(2)
+	assert.equal(clear.sensitive, true)
+	assert.equal(trash.iconName, "user-trash-full-symbolic")
+	assert.equal(placeholder.revealChild, false)
+
+	clear.emit("clicked")
+	assert.equal(fixture.dismiss_all(), 1)
 	const list = all.find((node) => node.type === "list")
-	assert.equal(list.props.persistent, true)
-	assert.equal(list.props.class, "notification-list vertical")
-	f.toggle(true)
-	f.cleanup()
-	assert.equal(f.intervals.at(-1)?.cancelled, true)
-	assert.equal(f.toggled(), false)
+	assert.equal(list.persistent, true)
+	assert.equal(list.cssClasses, undefined)
+
+	fixture.toggle(true)
+	mounted.dispose()
+	button.dispose()
+	assert.equal(fixture.intervals.at(-1)?.cancelled, true)
+	assert.equal(fixture.toggled(), false)
 })

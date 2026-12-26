@@ -1,13 +1,10 @@
+import app from "$lib/app"
+
 import { Gdk, Gtk } from "ags/gtk4"
-import { createBinding, createComputed, onCleanup } from "ags"
+import { createBinding, createComputed, createEffect, onCleanup } from "ags"
 
 import Gio from "gi://Gio"
 
-import Setter, { type setter_props } from "./Setter"
-
-import { Placeholder } from "widget/shared/Placeholder"
-
-import { asusctl } from "$service/asusctl"
 import {
 	clear_wallpaper,
 	ensure_wallpaper_preview,
@@ -17,14 +14,21 @@ import {
 	wallpaper_revision,
 } from "$lib/wallpaper"
 import { file_exists, file_size } from "$lib/files"
+import { fallback_monitor_width } from "$lib/windowing"
 import icons from "$lib/icons"
-import { notify } from "$lib/notifications"
-import { attempt, log_error } from "$lib/result"
-import { create_display_texture, hidden_drag_icon } from "$lib/textures"
-import { is_dialog_dismissed, type maybe_accessor } from "$lib/ui"
+import { notify } from "$lib/notification_daemon"
+import { attempt, err, log_error } from "$lib/result"
+import { create_display_texture, blank_texture } from "$lib/textures"
+import { is_dialog_dismissed, type maybe_accessor } from "$lib/gtk"
+import { type Opt, is_changed } from "$lib/option_schema"
 
-import { Opt } from "$lib/options"
+import { asusctl } from "$service/asusctl"
+
 import options, { scaled } from "$shell/options"
+
+import { Placeholder } from "widget/shared/Placeholder"
+
+import { Setter, type setter_props } from "./Setter"
 
 const { START, CENTER, END } = Gtk.Align
 const { VERTICAL } = Gtk.Orientation
@@ -35,194 +39,10 @@ type page_props = {
 	children?: JSX.Element | Array<JSX.Element>
 }
 
-function Page({ children = [] }: page_props) {
-	return (
-		<Gtk.ScrolledWindow
-			class="page"
-			css={scaled(300).as((px) => `min-height: ${px}px;`)}
-		>
-			<box class="page-content" vexpand orientation={VERTICAL}>
-				{children}
-			</box>
-		</Gtk.ScrolledWindow>
-	) as Gtk.ScrolledWindow
-}
-
-async function save_wallpaper(path: string) {
-	const saved = await set_wallpaper(path)
-	if (saved.ok) return
-	console.error("wallpaper.dialog: Failed to set wallpaper", saved.err)
-	void notify({
-		app_name: "Wallpaper",
-		summary: "Could not set wallpaper",
-		body: String(saved.err),
-		urgency: "critical",
-	})
-}
-
-function largest_monitor_pixels() {
-	const monitors = Gdk.Display.get_default()?.get_monitors()
-	let largest = 0
-	for (let index = 0; index < (monitors?.get_n_items() ?? 0); index++) {
-		const monitor = monitors?.get_item(index)
-		if (!(monitor instanceof Gdk.Monitor)) continue
-		const { width, height } = monitor.get_geometry()
-		largest = Math.max(
-			largest,
-			Math.ceil(Math.max(width, height) * monitor.get_scale()),
-		)
-	}
-	return largest || 1920
-}
-
-function WallpaperChooser() {
-	const is_set = wallpaper_revision.as(() => {
-		const size = file_size(wallpaper_path)
-		return size.ok && size.value > 0
-	})
-	const refresh_preview = () =>
-		ensure_wallpaper_preview(largest_monitor_pixels())
-	refresh_preview()
-	onCleanup(wallpaper_revision.subscribe(refresh_preview))
-	const preview_texture = createComputed(() =>
-		create_display_texture(wallpaper_preview() ?? "", largest_monitor_pixels()),
-	)
-	const preview = createComputed(
-		() => preview_texture()() ?? hidden_drag_icon(),
-	)
-	let dialog: Gtk.FileDialog | null = null
-	let dialog_open = false
-
-	function ensure_dialog() {
-		if (dialog) return dialog
-		dialog = new Gtk.FileDialog({ title: "Set wallpaper", modal: true })
-		const filter = new Gtk.FileFilter()
-		filter.set_name("Images")
-		filter.add_mime_type("image/*")
-		dialog.set_default_filter(filter)
-		return dialog
-	}
-
-	function apply_choice(chooser: Gtk.FileDialog, result: Gio.AsyncResult) {
-		const chosen = attempt(
-			() => chooser.open_finish(result)?.get_path() ?? null,
-		)
-		if (!chosen.ok) {
-			if (!is_dialog_dismissed(chosen.err))
-				console.error(
-					"wallpaper.dialog: Failed to choose wallpaper",
-					chosen.err,
-				)
-			return
-		}
-		if (chosen.value) void save_wallpaper(chosen.value)
-	}
-
-	function open_dialog() {
-		if (dialog_open) return
-		dialog_open = true
-
-		const opened = attempt(() => {
-			const chooser = ensure_dialog()
-			if (file_exists(wallpaper_path))
-				chooser.set_initial_file(Gio.File.new_for_path(wallpaper_path))
-			chooser.open(null, null, (_source, result) => {
-				dialog_open = false
-				if (result) apply_choice(chooser, result)
-			})
-		})
-		if (opened.ok) return
-		dialog_open = false
-		log_error(opened, "wallpaper.dialog: Failed to open wallpaper chooser")
-	}
-
-	return (
-		<box class="row">
-			<overlay
-				cursor={Gdk.Cursor.new_from_name("pointer", null)}
-				tooltipText={is_set.as((set) => (set ? "Middle-click to clear" : ""))}
-			>
-				<Gtk.GestureClick button={Gdk.BUTTON_PRIMARY} onPressed={open_dialog} />
-				<Gtk.GestureClick
-					button={Gdk.BUTTON_MIDDLE}
-					onPressed={clear_wallpaper}
-				/>
-				<revealer
-					transitionDuration={options.transition.duration.as(
-						(value) => value * 4,
-					)}
-					revealChild={is_set.as((set) => !set)}
-					transitionType={CROSSFADE}
-					$type="overlay"
-				>
-					<Placeholder
-						iconName={icons.missing}
-						label="Click here to set wallpaper"
-					/>
-				</revealer>
-				<Gtk.Picture
-					class="preview"
-					hexpand
-					vexpand
-					canShrink
-					contentFit={COVER}
-					paintable={preview}
-				/>
-			</overlay>
-		</box>
-	)
-}
-
 type group_props = {
 	title: maybe_accessor<string>
 	visible?: maybe_accessor<boolean>
 	children?: JSX.Element | Array<JSX.Element>
-}
-
-const option_by_row = new WeakMap<object, Opt<any>>()
-
-function collect_row_options(children: JSX.Element | JSX.Element[]) {
-	return (Array.isArray(children) ? children : [children])
-		.map((child) =>
-			child && typeof child === "object" ? option_by_row.get(child) : undefined,
-		)
-		.filter((opt): opt is Opt<any> => opt !== undefined)
-}
-
-function Group({ title, visible = true, children = [] }: group_props) {
-	const group_options = collect_row_options(children)
-	const any_changed =
-		group_options.length > 0
-			? createComputed(() =>
-					group_options.some((opt) => opt() !== opt.get_default()),
-				)
-			: false
-
-	const reset_group = () => group_options.forEach((opt) => opt.reset())
-
-	return (
-		<box class="group" orientation={VERTICAL} visible={visible}>
-			<centerbox class="header" valign={CENTER}>
-				<label
-					class="title"
-					$type="start"
-					halign={START}
-					valign={END}
-					label={title}
-				/>
-				<button
-					class="reset"
-					$type="end"
-					halign={END}
-					onClicked={reset_group}
-					sensitive={any_changed}
-				>
-					<image iconName={icons.ui.refresh} useFallback />
-				</button>
-			</centerbox>
-			<box orientation={VERTICAL}>{children}</box>
-		</box>
-	)
 }
 
 type row_props = setter_props & {
@@ -230,35 +50,8 @@ type row_props = setter_props & {
 	note?: string
 }
 
-function Row({ opt, title, note, enums }: row_props) {
-	const is_changed = createComputed(() => opt() !== opt.get_default())
-
-	const row = (
-		<box class="row" tooltipText={note}>
-			<label class="row-title" xalign={0} valign={CENTER} label={title} />
-
-			<box hexpand />
-
-			<box valign={CENTER}>
-				<Setter opt={opt} enums={enums} />
-				<button
-					class="reset"
-					valign={CENTER}
-					onClicked={() => opt.reset()}
-					sensitive={is_changed}
-				>
-					<image iconName={icons.ui.refresh} useFallback />
-				</button>
-			</box>
-		</box>
-	) as Gtk.Box
-	option_by_row.set(row, opt)
-	return row
-}
-
 const {
 	autotheme,
-	scale: ui_scale,
 	font,
 	theme,
 	transition,
@@ -289,6 +82,240 @@ const {
 	widget,
 	border,
 } = theme
+
+export type settings_page = {
+	name: string
+	icon_name: string
+	widget: Gtk.Widget
+}
+
+function Page({ children = [] }: page_props) {
+	return (
+		<Gtk.ScrolledWindow
+			class="page"
+			css={scaled(300).as((px) => `min-height: ${px}px;`)}
+		>
+			<box class="page-content" vexpand orientation={VERTICAL}>
+				{children}
+			</box>
+		</Gtk.ScrolledWindow>
+	) as Gtk.ScrolledWindow
+}
+
+async function save_wallpaper(path: string | null) {
+	const saved = path
+		? await set_wallpaper(path)
+		: err("Select a wallpaper with a local file path")
+	if (log_error(saved, "wallpaper.dialog: Failed to set wallpaper")) return
+	log_error(
+		await notify({
+			app_name: "Wallpaper",
+			summary: "Could not set wallpaper",
+			body: String(saved.err),
+			urgency: "critical",
+		}),
+		"wallpaper.dialog: Failed to send notification",
+	)
+}
+
+function largest_monitor_pixels() {
+	if (!Gdk.Display.get_default()) return fallback_monitor_width
+
+	let largest = 0
+	for (const monitor of app.get_monitors()) {
+		const { width, height } = monitor.get_geometry()
+		largest = Math.max(
+			largest,
+			Math.ceil(Math.max(width, height) * monitor.get_scale()),
+		)
+	}
+	return largest || fallback_monitor_width
+}
+
+function WallpaperChooser() {
+	const is_set = wallpaper_revision.as(() => {
+		const size = file_size(wallpaper_path)
+		return size.ok && size.value > 0
+	})
+
+	function refresh_preview() {
+		return ensure_wallpaper_preview(largest_monitor_pixels())
+	}
+	refresh_preview()
+	onCleanup(wallpaper_revision.subscribe(refresh_preview))
+
+	const open_dialog = create_wallpaper_dialog()
+
+	return (
+		<box class="row">
+			<overlay
+				cursor={Gdk.Cursor.new_from_name("pointer", null)}
+				tooltipText={is_set.as((set) => (set ? "Middle-click to clear" : ""))}
+			>
+				<Gtk.GestureClick button={Gdk.BUTTON_PRIMARY} onPressed={open_dialog} />
+				<Gtk.GestureClick
+					button={Gdk.BUTTON_MIDDLE}
+					onPressed={clear_wallpaper}
+				/>
+				<revealer
+					transitionDuration={options.transition.duration.as(
+						(value) => value * 4,
+					)}
+					revealChild={is_set.as((set) => !set)}
+					transitionType={CROSSFADE}
+					$type="overlay"
+				>
+					<Placeholder
+						icon_name={icons.missing}
+						label="Click here to set wallpaper"
+					/>
+				</revealer>
+				<Gtk.Picture
+					class="preview"
+					hexpand
+					vexpand
+					canShrink
+					contentFit={COVER}
+					$={(self) =>
+						createEffect(() => {
+							const texture = create_display_texture(
+								wallpaper_preview() ?? "",
+								largest_monitor_pixels(),
+							)
+							function update() {
+								self.paintable = texture.peek() ?? blank_texture()
+							}
+							update()
+							onCleanup(texture.subscribe(update))
+						})
+					}
+				/>
+			</overlay>
+		</box>
+	)
+}
+
+function create_wallpaper_dialog() {
+	let dialog: Gtk.FileDialog | null = null
+	let dialog_open = false
+
+	function ensure_dialog() {
+		if (dialog) return dialog
+
+		dialog = new Gtk.FileDialog({ title: "Set wallpaper", modal: true })
+		const filter = new Gtk.FileFilter()
+		filter.set_name("Images")
+		filter.add_mime_type("image/*")
+		dialog.set_default_filter(filter)
+		return dialog
+	}
+
+	function apply_choice(chooser: Gtk.FileDialog, response: Gio.AsyncResult) {
+		const chosen = attempt(
+			() => chooser.open_finish(response)?.get_path() ?? null,
+		)
+		if (!chosen.ok) {
+			if (!is_dialog_dismissed(chosen.err))
+				log_error(chosen, "wallpaper.dialog: Failed to choose wallpaper")
+			return
+		}
+
+		void save_wallpaper(chosen.value)
+	}
+
+	function open_dialog() {
+		if (dialog_open) return
+
+		dialog_open = true
+
+		const opened = attempt(() => {
+			const chooser = ensure_dialog()
+			if (file_exists(wallpaper_path))
+				chooser.set_initial_file(Gio.File.new_for_path(wallpaper_path))
+			chooser.open(null, null, (_source, response) => {
+				dialog_open = false
+				if (response) apply_choice(chooser, response)
+			})
+		})
+		if (opened.ok) return
+
+		dialog_open = false
+		log_error(opened, "wallpaper.dialog: Failed to open wallpaper chooser")
+	}
+
+	return open_dialog
+}
+
+const option_by_row = new WeakMap<object, Opt<any>>()
+
+function collect_row_options(children: JSX.Element | JSX.Element[]) {
+	return (Array.isArray(children) ? children : [children])
+		.map((child) =>
+			child && typeof child === "object" ? option_by_row.get(child) : undefined,
+		)
+		.filter((opt): opt is Opt<any> => opt !== undefined)
+}
+
+function Group({ title, visible = true, children = [] }: group_props) {
+	const group_options = collect_row_options(children)
+	const any_changed =
+		group_options.length > 0
+			? createComputed(() => group_options.some(is_changed))
+			: false
+
+	function reset_group() {
+		group_options.forEach((opt) => opt.reset())
+	}
+	return (
+		<box class="group" orientation={VERTICAL} visible={visible}>
+			<centerbox class="header" valign={CENTER}>
+				<label
+					class="title"
+					$type="start"
+					halign={START}
+					valign={END}
+					label={title}
+				/>
+				<button
+					class="reset"
+					$type="end"
+					halign={END}
+					onClicked={reset_group}
+					sensitive={any_changed}
+				>
+					<image iconName={icons.ui.refresh} useFallback />
+				</button>
+			</centerbox>
+			<box orientation={VERTICAL}>{children}</box>
+		</box>
+	)
+}
+
+function Row({ opt, title, note, choices }: row_props) {
+	const changed = createComputed(() => is_changed(opt))
+
+	const row = (
+		<box class="row" tooltipText={note}>
+			<label class="row-title" xalign={0} valign={CENTER} label={title} />
+
+			<box hexpand />
+
+			<box valign={CENTER}>
+				<Setter opt={opt} choices={choices} />
+				<button
+					class="reset"
+					valign={CENTER}
+					onClicked={() => opt.reset()}
+					sensitive={changed}
+				>
+					<image iconName={icons.ui.refresh} useFallback />
+				</button>
+			</box>
+		</box>
+	) as Gtk.Box
+	option_by_row.set(row, opt)
+	return row
+}
 
 function SchemeColors({
 	name,
@@ -327,7 +354,7 @@ function Appearance() {
 
 			<Group title="Interface">
 				<Row
-					opt={ui_scale}
+					opt={options.scale}
 					title="Scale"
 					note="Scales the whole shell — helps on small or low-res displays"
 				/>
@@ -347,9 +374,9 @@ function Appearance() {
 					title="Transparency"
 					note="0 is a solid background"
 				/>
-				<Row opt={widget.opacity} title="Widget Opacity" />
+				<Row opt={widget.opacity} title="Widget Transparency" />
 				<Row opt={border.width} title="Border Width" />
-				<Row opt={border.opacity} title="Border Opacity" />
+				<Row opt={border.opacity} title="Border Transparency" />
 				<Row opt={hyprland.inactiveBorder} title="Inactive Border" />
 			</Group>
 
@@ -415,7 +442,7 @@ function Shell() {
 }
 
 function System() {
-	const refresh_rates = createBinding(asusctl, "refreshRates")
+	const refresh_rates = createBinding(asusctl, "refresh_rates")
 	return (
 		<Page>
 			<Group title="Notifications">
@@ -437,21 +464,19 @@ function System() {
 			</Group>
 
 			<Group title="ASUS" visible={createBinding(asusctl, "available")}>
-				<Row opt={asus.ac_hz} title="Refresh Rate (AC)" enums={refresh_rates} />
+				<Row
+					opt={asus.ac_hz}
+					title="Refresh Rate (AC)"
+					choices={refresh_rates}
+				/>
 				<Row
 					opt={asus.bat_hz}
 					title="Refresh Rate (Battery)"
-					enums={refresh_rates}
+					choices={refresh_rates}
 				/>
 			</Group>
 		</Page>
 	) as Gtk.Widget
-}
-
-export type settings_page = {
-	name: string
-	icon_name: string
-	widget: Gtk.Widget
 }
 
 export function create_pages(): settings_page[] {

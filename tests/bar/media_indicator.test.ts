@@ -1,78 +1,57 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { load_module } from "../load_module.ts"
+
 import {
-	accessor,
-	jsx_runtime,
-	make,
-	nodes,
-	create_binding,
-	render_with,
 	capture_timer,
+	create_jsx,
+	emitter,
+	gnim,
+	mount,
+	nodes,
+	revealer_transitions,
 	type fake_timer,
 } from "../helpers.ts"
+import { load_module } from "../load_module.ts"
 
 function player(bus_name: string, status = 2) {
-	const handlers = new Map<number, () => void>()
 	const calls: string[] = []
-	return {
-		calls,
-		handlers,
-		title: "",
-		artist: "",
-		entry: "",
-		get_bus_name: () => bus_name,
-		get_title() {
-			return this.title
+	return emitter({
+		fields: {
+			calls,
+			title: "",
+			artist: "",
+			entry: "",
+			get_bus_name: () => bus_name,
+			get_title() {
+				return this.title
+			},
+			get_playback_status: () => status,
+			pause: () => calls.push("pause"),
+			play: () => calls.push("play"),
 		},
-		get_playback_status: () => status,
-		pause: () => calls.push("pause"),
-		play: () => calls.push("play"),
-		connect(_signal: string, fn: () => void) {
-			const id = handlers.size + 1
-			handlers.set(id, fn)
-			return id
-		},
-		disconnect: (id: number) => handlers.delete(id),
-	}
+	})
 }
 
-async function media_fixture(players, preferred = "") {
+async function media_fixture(initial_players, { preferred = "" } = {}) {
+	const media = emitter({ fields: { players: initial_players } })
 	const timers: fake_timer[] = []
-	const cleanups: (() => void)[] = []
-	let reveal = false
+	const jsx = create_jsx()
 	const module = await load_module(
 		"widget/Bar/components/Buttons/MediaIndicator.tsx",
 		{
-			ags: {
-				createBinding: create_binding,
-				createComputed: accessor,
-				createState: (initial) => {
-					reveal = initial
-					return [
-						accessor(() => reveal),
-						(next) => {
-							reveal = next
-						},
-					]
-				},
-				onCleanup: (fn) => cleanups.push(fn),
-				With: render_with,
-			},
+			ags: gnim,
 			"ags/gtk4": {
 				Gtk: {
 					Align: { CENTER: 3 },
-					RevealerTransitionType: { SLIDE_LEFT: 4 },
+					RevealerTransitionType: revealer_transitions,
 					EventControllerMotion: "motion",
 				},
 			},
-			"ags/gtk4/jsx-runtime": jsx_runtime,
-			"$lib/time": {
-				timeout: capture_timer(timers),
-			},
+			"ags/gtk4/jsx-runtime": jsx,
+			"$lib/time": { timeout: capture_timer(timers) },
 			"gi://AstalMpris": {
 				default: {
-					get_default: () => ({ players }),
+					get_default: () => media,
 					PlaybackStatus: { PLAYING: 0 },
 				},
 			},
@@ -80,98 +59,118 @@ async function media_fixture(players, preferred = "") {
 			"$shell/options": {
 				default: {
 					bar: { media: { preferred: () => preferred } },
-					notifications: { dismiss: { peek: () => 3000 } },
+					notifications: { dismiss: gnim.createState(3000)[0] },
 				},
 			},
-			"../PanelButton": { PanelButton: (props) => make("panel", props) },
+			"../PanelButton": {
+				PanelButton: (props) => jsx.jsx("panel", props),
+			},
 			"$lib/icons": { default: { fallback: { audio: "audio" } } },
 		},
 	)
-	const root = module.MediaIndicator()
-	const button = nodes(root, "panel")[0]
-	const revealer = nodes(root, "revealer")[0]
-	const self = { destroyed: false, in_destruction: () => self.destroyed }
-	revealer?.props.$(self)
-	return {
-		root,
-		button,
-		revealer,
-		self,
-		timers,
-		cleanups,
-		motion: nodes(root, "motion")[0],
-		label: nodes(root, "label")[0],
-		image: nodes(root, "image")[0],
-		reveal: () => reveal,
-	}
+
+	const { tree, dispose } = mount(() => module.MediaIndicator())
+	return { tree, dispose, media, timers }
 }
 
 test("no player hides the indicator", async () => {
-	const f = await media_fixture([])
-	assert.equal(f.root.props.visible(), false)
-	assert.equal(f.button, undefined)
+	const fixture = await media_fixture([])
+	assert.equal(fixture.tree.visible, false)
+	assert.equal(nodes(fixture.tree, "panel").length, 0)
+	fixture.media.players = [player("new")]
+	fixture.media.emit("notify::players")
+	assert.equal(fixture.tree.visible, true)
+	assert.equal(nodes(fixture.tree, "panel").length, 1)
+	fixture.dispose()
 })
 
 test("the preferred player is chosen and a click toggles its playback", async () => {
 	const spotify = player("org.mpris.MediaPlayer2.spotify", 0)
 	const other = player("org.mpris.MediaPlayer2.firefox", 2)
-	const f = await media_fixture([other, spotify], "spotify")
-	assert.equal(f.root.props.visible(), true)
-	f.button.props.onClicked()
+	const fixture = await media_fixture([other, spotify], {
+		preferred: "spotify",
+	})
+	assert.equal(fixture.tree.visible, true)
+	nodes(fixture.tree, "panel")[0].emit("clicked")
 	assert.deepEqual(spotify.calls, ["pause"])
+	fixture.dispose()
+
 	const paused = await media_fixture([other])
-	paused.button.props.onClicked()
+	nodes(paused.tree, "panel")[0].emit("clicked")
 	assert.deepEqual(other.calls, ["play"])
+	paused.dispose()
 })
 
 test("the label shows artist and title with fallbacks", async () => {
 	const current = player("a")
-	const f = await media_fixture([current])
-	assert.equal(f.label.props.label(), "Untitled")
+	const fixture = await media_fixture([current])
+	const label = nodes(fixture.tree, "label")[0]
+	const image = nodes(fixture.tree, "image")[0]
+	assert.equal(label.label, "Untitled")
+	assert.equal(image.iconName, "audio")
+
 	current.title = "Song"
-	assert.equal(f.label.props.label(), "Song")
+	current.emit("notify::title")
+	assert.equal(label.label, "Song")
 	current.artist = "Band"
-	assert.equal(f.label.props.label(), "Band - Song")
-	assert.equal(f.image.props.iconName(), "audio")
+	current.emit("notify::artist")
+	assert.equal(label.label, "Band - Song")
 	current.entry = "spotify"
-	assert.equal(f.image.props.iconName(), "spotify")
+	current.emit("notify::entry")
+	assert.equal(image.iconName, "spotify")
+	fixture.dispose()
 })
 
 test("a new title reveals briefly, hovering keeps it open and cleanup resets", async () => {
 	const current = player("a")
-	const f = await media_fixture([current])
-	const [notify_title] = current.handlers.values()
+	const next = player("b")
+	const fixture = await media_fixture([current])
+	const revealer = nodes(fixture.tree, "revealer")[0]
+	const motion = nodes(fixture.tree, "motion")[0]
+	assert.equal(revealer.transitionType, revealer_transitions.SLIDE_LEFT)
+	assert.equal(revealer.revealChild, false)
+	assert.equal(fixture.timers.length, 0)
 	current.title = "One"
-	notify_title()
-	assert.equal(f.reveal(), true)
-	assert.equal(f.timers.length, 1)
-	assert.equal(f.timers[0].ms, 3000)
-	notify_title()
-	assert.equal(f.timers.length, 1)
+	current.emit("notify::title")
+	assert.equal(revealer.revealChild, true)
+	assert.equal(fixture.timers.length, 1)
+	assert.equal(fixture.timers[0].ms, 3000)
+
+	current.emit("notify::title")
+	assert.equal(fixture.timers.length, 1)
 	current.title = "Two"
-	notify_title()
-	assert.equal(f.timers[0].cancelled, true)
-	f.timers[1].callback()
-	assert.equal(f.reveal(), false)
+	current.emit("notify::title")
+	assert.equal(fixture.timers[0].cancelled, true)
+	fixture.timers[1].callback()
+	assert.equal(revealer.revealChild, false)
 
 	current.title = "Three"
-	notify_title()
-	f.motion.props.onEnter()
-	assert.equal(f.timers[2].cancelled, true)
-	assert.equal(f.reveal(), true)
-	f.motion.props.onLeave()
-	assert.equal(f.reveal(), false)
+	current.emit("notify::title")
+	motion.emit("enter")
+	assert.equal(fixture.timers[2].cancelled, true)
+	current.title = "Hovered"
+	current.emit("notify::title")
+	assert.equal(fixture.timers.length, 3)
+	assert.equal(revealer.revealChild, true)
+	motion.emit("leave")
+	assert.equal(revealer.revealChild, false)
 
 	current.title = "Four"
-	notify_title()
-	f.self.destroyed = true
-	f.timers[3].callback()
-	assert.equal(f.reveal(), true)
-
-	current.title = "Five"
-	notify_title()
-	for (const cleanup of f.cleanups) cleanup()
-	assert.equal(current.handlers.size, 0)
-	assert.equal(f.timers[4].cancelled, true)
-	assert.equal(f.reveal(), false)
+	current.emit("notify::title")
+	assert.equal(revealer.revealChild, true)
+	fixture.media.players = [next]
+	fixture.media.emit("notify::players")
+	assert.equal(fixture.timers[3].cancelled, true)
+	assert.equal(current.listeners.size, 0)
+	assert.equal(revealer.revealChild, false)
+	assert.equal(nodes(fixture.tree, "revealer").length, 1)
+	const next_revealer = nodes(fixture.tree, "revealer")[0]
+	assert.notEqual(next_revealer, revealer)
+	next.title = "Five"
+	next.emit("notify::title")
+	assert.equal(next_revealer.revealChild, true)
+	fixture.dispose()
+	assert.equal(fixture.timers[4].cancelled, true)
+	assert.equal(next.listeners.size, 0)
+	assert.equal(next_revealer.revealChild, false)
 })

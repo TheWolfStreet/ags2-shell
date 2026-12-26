@@ -1,9 +1,11 @@
+import app from "$lib/app"
+
 import { createRoot, createState } from "ags"
 import { Gdk, Gtk } from "ags/gtk4"
 
-import app from "$lib/app"
 import icons from "$lib/icons"
 import { idle } from "$lib/time"
+
 import { IconPicker } from "./IconPicker"
 
 export function choose_icon(
@@ -25,6 +27,7 @@ export function choose_icon(
 
 		function close_on_escape(_controller: unknown, keyval: number) {
 			if (keyval !== Gdk.KEY_Escape) return false
+
 			close()
 			return true
 		}

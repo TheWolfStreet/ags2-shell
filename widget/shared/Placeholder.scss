@@ -5,12 +5,12 @@
 	padding: calc(var(--padding) * 2);
 
 	image {
-		color: color-mix(in srgb, var(--fg) 70%, transparent);
+		color: fg-alpha(70%);
 		margin-bottom: 0.1em;
 	}
 
 	label {
-		color: color-mix(in srgb, var(--fg) 70%, transparent);
+		color: fg-alpha(70%);
 		font-size: 1.25em;
 	}
 }

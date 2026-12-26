@@ -1,4 +1,5 @@
-dialog,
+@use "primitives" as *;
+
 .dialog {
 	background-color: var(--bg);
 	color: var(--fg);
@@ -73,13 +74,13 @@ scrolledwindow {
 			background-color: color-mix(in srgb, var(--bg) 70%, transparent);
 
 			slider {
-				background-color: color-mix(in srgb, var(--fg) 70%, transparent);
+				background-color: fg-alpha(70%);
 				min-width: 0.6em;
 			}
 		}
 
 		slider {
-			background-color: color-mix(in srgb, var(--fg) 50%, transparent);
+			background-color: fg-alpha(50%);
 			border-radius: var(--radius);
 			min-width: 0.4em;
 			min-height: 2em;

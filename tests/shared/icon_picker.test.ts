@@ -1,53 +1,70 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+
+import {
+	create_jsx,
+	emitter,
+	gnim,
+	make as make_node,
+	mount,
+	nodes,
+	StringObject,
+} from "../helpers.ts"
 import { load_module } from "../load_module.ts"
-import icons from "../../lib/icons.ts"
-import { create_state, nodes, read, string_object } from "../helpers.ts"
 
 async function picker_fixture(names: string[]) {
 	const scrolls: unknown[] = []
-	const cleanups: (() => void)[] = []
 	const candidates: any[] = []
-	let pending = 0
+	let next_pending = 0
+	let theme_reads = 0
+	const theme = emitter({ fields: { get_icon_names: () => names } })
 
-	function make(type, props: Record<string, any> = {}) {
-		if (typeof type === "function") return type(props)
-		const children = [props.children].flat().filter(Boolean)
-		const tree: Record<string, any> = {
-			type,
-			props,
-			children,
-			connect(signal, handler) {
-				if (signal === "activate") tree.activate = handler
-				return 1
-			},
-			scroll_to: () => scrolls.push(props.class),
-		}
-		props.$?.(tree)
+	function host(type, props: Record<string, any> = {}) {
+		const tree: Record<string, any> = make_node(type, props)
+		const signals = emitter()
+		tree.connect = signals.connect
+		tree.disconnect = signals.disconnect
+		tree.activate = (_grid, position) => signals.emit("activate", position)
+		tree.scroll_to = () => scrolls.push(tree.class)
 		return tree
 	}
 
 	function filter_model(_model, filter) {
-		const handlers = new Map<number, () => void>()
-		const model: any = {
-			filter,
-			model: null,
-			handlers,
-			set_incremental() {},
-			set_model: (next) => (model.model = next),
-			get_pending: () => pending,
-			get items() {
-				return (model.model?.items ?? []).filter((name: string) =>
-					name.includes(filter.search),
-				)
+		const model: any = emitter({
+			fields: {
+				filter,
+				model: null as { items: string[] } | null,
+				pending: 0,
+				incremental: false,
+				set_incremental(value) {
+					this.incremental = value
+				},
+				set_model(next) {
+					this.model = next
+					this.pending = next && this.incremental ? next_pending : 0
+				},
+				get_pending() {
+					return this.pending
+				},
+				get items() {
+					if (this.pending) return []
+					return (this.model?.items ?? []).filter((name: string) => {
+						const text = filter.ignore_case ? name.toLowerCase() : name
+						const search = filter.ignore_case
+							? filter.search.toLowerCase()
+							: filter.search
+						return filter.match_mode === 1 && text.includes(search)
+					})
+				},
+				get_n_items() {
+					return this.items.length
+				},
+				complete() {
+					this.pending = 0
+					model.emit("notify::pending")
+				},
 			},
-			get_n_items: () => model.items.length,
-			connect: (_signal, handler) => {
-				handlers.set(handlers.size + 1, handler)
-				return handlers.size
-			},
-			disconnect: (id) => handlers.delete(id),
-		}
+		})
 		candidates.push(model)
 		return model
 	}
@@ -60,9 +77,28 @@ async function picker_fixture(names: string[]) {
 		StringFilterMatchMode: { SUBSTRING: 1 },
 		ScrolledWindow: "scrolled",
 		GridView: "grid",
-		StringObject: string_object,
-		IconTheme: { get_for_display: () => ({ get_icon_names: () => names }) },
-		StringList: { new: (items) => ({ items }) },
+		StringObject,
+		IconTheme: {
+			get_for_display: () => ({
+				get_icon_names() {
+					theme_reads++
+					return theme.get_icon_names()
+				},
+				connect: theme.connect,
+				disconnect: theme.disconnect,
+			}),
+		},
+		StringList: {
+			new: (items) => ({
+				items: [...items],
+				get_n_items() {
+					return this.items.length
+				},
+				splice(start, count, next) {
+					this.items.splice(start, count, ...next)
+				},
+			}),
+		},
 		PropertyExpression: { new: () => ({}) },
 		NoSelection: {
 			new: (model) => {
@@ -70,63 +106,67 @@ async function picker_fixture(names: string[]) {
 					model,
 					set_model: (next) => (selection.model = next),
 					get_item: (position) =>
-						new string_object(selection.model.items[position]),
+						new StringObject(selection.model.items[position]),
 				}
 				return selection
 			},
 		},
 		StringFilter: {
-			new: () => {
-				const filter: Record<string, unknown> = {}
-				return Object.assign(filter, {
-					set_ignore_case() {},
-					set_match_mode() {},
-					set_search: (value) => (filter.search = value),
-				})
-			},
+			new: () => ({
+				ignore_case: false,
+				match_mode: 0,
+				search: "",
+				set_ignore_case(value) {
+					this.ignore_case = value
+				},
+				set_match_mode(value) {
+					this.match_mode = value
+				},
+				set_search(value) {
+					this.search = value
+				},
+			}),
 		},
 		FilterListModel: { new: filter_model },
 		SignalListItemFactory: { new: () => ({ connect() {} }) },
 	}
+	const jsx = create_jsx(host)
 
 	const { IconPicker } = await load_module("widget/shared/IconPicker.tsx", {
-		ags: {
-			createState: create_state,
-			onCleanup: (fn) => cleanups.push(fn),
-		},
+		ags: gnim,
 		"ags/gtk4": { Gdk: { Display: { get_default: () => ({}) } }, Gtk: gtk },
-		"ags/gtk4/jsx-runtime": { jsx: make, jsxs: make },
+		"ags/gtk4/jsx-runtime": jsx,
 		"gi://Pango": { default: { EllipsizeMode: { END: 3 } } },
-		"$lib/icons": { default: icons },
+
 		"widget/shared/Placeholder": {
-			Placeholder: (props) => make("placeholder", props),
+			Placeholder: (props) => jsx.jsx("placeholder", props),
 		},
 	})
 
-	const [active, set_active, subscribers] = create_state(false)
+	const [active, set_active] = gnim.createState(false)
 	const picked: string[] = []
-	const root = IconPicker({ active, on_pick: (name) => picked.push(name) })
+	const { tree: root, dispose } = mount(() =>
+		IconPicker({ active, on_pick: (name) => picked.push(name) }),
+	)
 	const entry = nodes(root, "entry")[0]
 	const grids = nodes(root, "scrolled")
 	const placeholder = nodes(root, "placeholder")[0]
 	return {
 		root,
+		theme_reads: () => theme_reads,
+		replace(next: string[]) {
+			names = next
+			theme.emit("changed")
+		},
 		entry,
 		grid: (index: number) => nodes(grids[index], "grid")[0],
-		shown: () => [
-			read(grids[0].props.visible),
-			read(grids[1].props.visible),
-			read(placeholder.props.visible),
-		],
+		shown: () => [grids[0].visible, grids[1].visible, placeholder.visible],
 		scrolls,
-		cleanups,
 		candidates,
-		subscribers,
 		picked,
 		set_active,
-		set_pending: (value: number) => {
-			pending = value
-		},
+		dispose,
+		set_pending: (value: number) => (next_pending = value),
 	}
 }
 
@@ -140,11 +180,11 @@ test("the icon picker resets its search each time it becomes active", async () =
 	picker.entry.props.onNotifyText({ text: "edit" })
 	assert.deepEqual(picker.shown(), [false, true, false])
 	picker.set_active(true)
-	assert.equal(read(picker.entry.props.text), "edit")
+	assert.equal(picker.entry.text, "edit")
 
 	picker.set_active(false)
 	picker.set_active(true)
-	assert.equal(read(picker.entry.props.text), "")
+	assert.equal(picker.entry.text, "")
 	assert.deepEqual(picker.shown(), [true, false, false])
 })
 
@@ -154,12 +194,27 @@ test("picking an icon reports its name and nothing else", async () => {
 	const grid = picker.grid(0)
 	grid.activate(grid, 2)
 	assert.deepEqual(picker.picked, ["folder"])
-	assert.equal(read(picker.entry.props.text), "")
+	assert.equal(picker.entry.text, "")
 
 	picker.entry.props.onNotifyText({ text: "paste" })
 	const filtered = picker.grid(1)
 	filtered.activate(filtered, 0)
 	assert.deepEqual(picker.picked, ["folder", "edit-paste"])
+})
+
+test("incremental search waits for pending results and matches regardless of case", async () => {
+	const picker = await picker_fixture(["edit-copy", "Folder"])
+	picker.set_active(true)
+	picker.set_pending(1)
+	picker.entry.props.onNotifyText({ text: "fold" })
+	const [candidate] = picker.candidates
+	assert.deepEqual(picker.shown(), [true, false, false])
+	assert.equal(candidate.get_pending(), 1)
+	candidate.complete()
+	assert.deepEqual(picker.shown(), [false, true, false])
+	picker.grid(1).activate(picker.grid(1), 0)
+	assert.deepEqual(picker.picked, ["Folder"])
+	picker.dispose()
 })
 
 test("leaving the picker or disposing it cancels a pending search", async () => {
@@ -168,16 +223,54 @@ test("leaving the picker or disposing it cancels a pending search", async () => 
 	picker.set_pending(1)
 	picker.entry.props.onNotifyText({ text: "fold" })
 	const [leaving] = picker.candidates
-	assert.equal(leaving.handlers.size, 1)
+	assert.equal(leaving.listeners.size, 1)
+	assert.equal(leaving.get_pending(), 1)
+
 	picker.set_active(false)
 	assert.equal(leaving.model, null)
-	assert.equal(leaving.handlers.size, 0)
+	assert.equal(leaving.listeners.size, 0)
+	leaving.complete()
+	assert.deepEqual(picker.shown(), [true, false, false])
 
 	picker.set_active(true)
 	picker.entry.props.onNotifyText({ text: "edit" })
 	const disposed = picker.candidates.at(-1)
-	for (const cleanup of picker.cleanups) cleanup()
+	picker.dispose()
 	assert.equal(disposed.model, null)
-	assert.equal(disposed.handlers.size, 0)
-	assert.equal(picker.subscribers.size, 0)
+	assert.equal(disposed.listeners.size, 0)
+	disposed.complete()
+	const scrolls = picker.scrolls.length
+	picker.set_active(false)
+	picker.set_active(true)
+	assert.equal(picker.scrolls.length, scrolls)
+})
+
+test("theme changes refresh an active filtered icon picker", async () => {
+	const fixture = await picker_fixture(["old"])
+	fixture.set_active(true)
+	fixture.entry.props.onNotifyText({ text: "new" })
+	assert.equal(fixture.shown()[2], true)
+	fixture.replace(["new"])
+	assert.equal(fixture.shown()[1], true)
+})
+
+test("hidden theme changes reload once on reopening and clear the old filter", async () => {
+	const fixture = await picker_fixture(["old"])
+	fixture.set_active(true)
+	fixture.entry.props.onNotifyText({ text: "old" })
+	assert.deepEqual(fixture.shown(), [false, true, false])
+
+	fixture.set_active(false)
+	const reads = fixture.theme_reads()
+	fixture.replace(["intermediate"])
+	fixture.replace(["new"])
+	assert.equal(fixture.theme_reads(), reads)
+
+	fixture.set_active(true)
+	assert.equal(fixture.theme_reads(), reads + 1)
+	assert.deepEqual(fixture.shown(), [true, false, false])
+
+	const grid = fixture.grid(0)
+	grid.activate(grid, 0)
+	assert.deepEqual(fixture.picked, ["new"])
 })

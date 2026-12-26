@@ -1,23 +1,29 @@
 import assert from "node:assert/strict"
-import test, { mock } from "node:test"
+import test from "node:test"
 import { createContext } from "node:vm"
+
 import * as result from "../../lib/result.ts"
 import { load_module } from "../load_module.ts"
-import { tick, subscribe_set } from "../helpers.ts"
+import { gnim, tick } from "../helpers.ts"
 
 const logged: unknown[][] = []
 
-test.beforeEach(() => {
+test.beforeEach((t) => {
+	assert.ok("mock" in t)
 	logged.length = 0
-	mock.method(console, "error", (...args: unknown[]) => logged.push(args))
+	t.mock.method(console, "error", (...args: unknown[]) => logged.push(args))
 })
-
-test.afterEach(() => mock.restoreAll())
 
 async function load_options(
 	initial,
 	on_write?: () => unknown,
-	{ move_fails = false, ensure_fails = false } = {},
+	{
+		move_fails = false,
+		move_refused = false,
+		ensure_fails = false,
+		fail_once = false,
+		ensure_failures = [] as string[],
+	} = {},
 ) {
 	const files = new Map([
 		[
@@ -31,37 +37,8 @@ async function load_options(
 	const moves: string[][] = []
 	const context = createContext({ console })
 
-	class Accessor extends Function {
-		declare get: () => unknown
-		declare subscribe: (callback: () => void) => () => boolean
-		constructor(get, subscribe) {
-			super("return arguments.callee.call_value()")
-			this.get = get
-			this.subscribe = subscribe
-		}
-		call_value() {
-			return this.get()
-		}
-		peek() {
-			return this.get()
-		}
-	}
-
-	function createState(initial_value) {
-		let value = initial_value
-		const subscribers = new Set<() => void>()
-		return [
-			new Accessor(() => value, subscribe_set(subscribers)),
-			(next) => {
-				if (Object.is(value, next)) return
-				value = next
-				for (const subscriber of [...subscribers]) subscriber()
-			},
-		]
-	}
-
 	const modules = {
-		ags: { Accessor, createState },
+		ags: { Accessor: gnim.Accessor, createState: gnim.createState },
 		"ags/file": {
 			readFile: (path: string) => files.get(path) ?? "",
 			writeFileAsync: async (path: string, content) => {
@@ -78,6 +55,8 @@ async function load_options(
 						path,
 						move(target: { path: string }) {
 							if (move_fails) throw new Error("move failed")
+							if (move_refused) return false
+
 							moves.push([path, target.path])
 							files.set(target.path, files.get(path) ?? "")
 							files.delete(path)
@@ -89,22 +68,28 @@ async function load_options(
 			},
 		},
 		"ags/gtk4": {
+			Gdk: {},
 			Gtk: {
-				IconTheme: class {
-					has_icon() {
-						return false
-					}
-				},
+				RevealerTransitionType: { SLIDE_DOWN: 1, SLIDE_UP: 2 },
 			},
 		},
-		"$lib/app": { default: { iconTheme: "default" } },
+		"$lib/app": {},
 		"$lib/icons": { default: { ui: { search: "search" } } },
 		"$lib/env": {
-			default: { paths: { cache: { base: "/cache" } }, distro: {} },
+			default: { paths: { cache: "/cache" } },
 		},
 		"$lib/files": {
-			ensure_file() {
-				if (ensure_fails) return result.err(new Error("read-only cache"))
+			ensure_file(path: string, { exclusive = false } = {}) {
+				if (ensure_failures[0] === path) {
+					ensure_failures.shift()
+					return result.err("disk full")
+				}
+				if (ensure_fails || fail_once) {
+					fail_once = false
+					return result.err("read-only cache")
+				}
+				if (exclusive && files.has(path)) return result.err("file exists")
+				if (!files.has(path)) files.set(path, "")
 				return result.ok(undefined)
 			},
 		},
@@ -124,6 +109,7 @@ async function load_options(
 					},
 					fire() {
 						if (!pending) return
+
 						pending = false
 						callback()
 					},
@@ -136,13 +122,14 @@ async function load_options(
 
 	const store = await load_module("lib/store.ts", modules, context)
 	const library = await load_module(
-		"lib/options.ts",
+		"lib/option_schema.ts",
 		{ ...modules, "$lib/store": store },
 		context,
 	)
+
 	const namespace = await load_module(
 		"shell/options.ts",
-		{ ...modules, "$lib/options": library },
+		{ ...modules, "$lib/option_schema": library },
 		context,
 	)
 	return {
@@ -153,10 +140,14 @@ async function load_options(
 		write_paths,
 		saves,
 		options: namespace.default,
-		ui_scale: namespace.ui_scale as () => number,
+		scale_factor: namespace.scale_factor as (
+			percent?: typeof namespace.default.scale,
+		) => number,
+		shows_favorites: namespace.shows_favorites,
+		bar_on_top: namespace.bar_on_top,
+		slide_for_position: namespace.slide_for_position,
 		collect_options: library.collect_options,
 		subscribe_options: library.subscribe_options,
-		surface_scale: namespace.surface_scale,
 		flush: namespace.flush_options as () => Promise<{
 			ok: boolean
 			err?: any
@@ -174,6 +165,7 @@ test("stores use caller paths and keep nested values and flushes independent", a
 	const second = create_store("/second.json")
 	assert.equal(first.get("nested.value"), 1)
 	assert.equal(second.get("nested.value"), 2)
+
 	first.set("nested.value", 3)
 	second.set("nested.value", 4)
 	first.del("nested.keep")
@@ -199,6 +191,7 @@ test("each store autosaves independently and flush cancels its pending debounce"
 	second.set("value", 3)
 	assert.equal(first_save.pending, true)
 	assert.equal(second_save.pending, true)
+
 	first_save.fire()
 	await tick()
 	assert.deepEqual(write_paths, ["/first.json"])
@@ -206,6 +199,7 @@ test("each store autosaves independently and flush cancels its pending debounce"
 	assert.equal(second_save.pending, true)
 	assert.equal((await second.flush()).ok, true)
 	assert.equal(second_save.pending, false)
+
 	second_save.fire()
 	assert.equal((await first.flush()).ok, true)
 	assert.deepEqual(write_paths, ["/first.json", "/second.json"])
@@ -218,6 +212,7 @@ test("unreadable store recovery does not block another store instance", async ()
 		undefined,
 		{ move_fails: true },
 	)
+
 	files.set("/broken.json", "{broken")
 	const broken = create_store("/broken.json")
 	const healthy = create_store("/healthy.json")
@@ -293,6 +288,44 @@ test("an unreadable store that cannot be set aside is never overwritten", async 
 	assert.deepEqual(writes, [])
 })
 
+test("a refused backup leaves the unread file untouched", async () => {
+	const { options, files, flush, writes } = await load_options(
+		"[1]",
+		undefined,
+		{
+			move_refused: true,
+		},
+	)
+	options.scale.set(125)
+	assert.equal((await flush()).ok, false)
+	assert.equal(files.get("/cache/options.json"), "[1]")
+	assert.deepEqual(writes, [])
+})
+
+test("a failed backup stays blocked through a failed autosave and path removal", async () => {
+	const path = "/cache/options.json"
+	const ensure_failures: string[] = []
+	const { options, flush, files, writes, saves } = await load_options(
+		"{broken",
+		undefined,
+		{ move_fails: true, ensure_failures },
+	)
+	options.scale.set(125)
+	files.delete(path)
+	ensure_failures.push(path)
+	saves[0].fire()
+	await tick()
+	ensure_failures.length = 0
+	files.set(path, "{broken")
+	assert.equal((await flush()).ok, false)
+	assert.equal(files.get(path), "{broken")
+
+	files.delete(path)
+	assert.equal((await flush()).ok, false)
+	assert.equal(files.has(path), false)
+	assert.deepEqual(writes, [])
+})
+
 test("persisted font sizes and legacy launcher counts stay unchanged", async () => {
 	for (const max of [0, 20]) {
 		const { options, flush, writes } = await load_options({
@@ -311,6 +344,7 @@ test("font and launcher validation reject malformed values without imposing lega
 	assert.equal(options.font.set("Sans 120.5").ok, true)
 	assert.equal(options.font.set('Sans"; color: red 80').ok, false)
 	assert.equal(options.font.set("Sans 0").ok, false)
+
 	for (const value of [Infinity, -1, 1.5])
 		assert.equal(options.launcher.apps.max.set(value).ok, false)
 	assert.equal(options.launcher.apps.max.set(20).ok, true)
@@ -385,8 +419,10 @@ test("set validates enums, numbers, colors, and string arrays before publishing"
 	assert.equal(options.theme.dark.bg.set("red; color: blue").ok, false)
 	assert.equal(options.notifications.blacklist.set([null]).ok, false)
 	assert.equal(options.bar.workspaces.count.set(0).ok, true)
+
 	const blacklist = ["Music"]
 	assert.equal(options.notifications.blacklist.set(blacklist).ok, true)
+
 	blacklist.push("Unexpected")
 	assert.deepEqual([...options.notifications.blacklist.peek()], ["Music"])
 	assert.equal(Object.isFrozen(options.notifications.blacklist.peek()), true)
@@ -437,6 +473,27 @@ test("reentrant subscribers cannot overwrite newer persisted values", async () =
 	assert.equal("scale" in writes[1], false)
 })
 
+test("one flush drains edits made during a pending write", async () => {
+	let release
+	const { options, flush, writes } = await load_options({}, () => {
+		if (!release)
+			return new Promise((resolve) => {
+				release = resolve
+			})
+	})
+
+	options.scale.set(120)
+	const saved = flush()
+	await tick()
+	options.scale.set(140)
+	release()
+	assert.equal((await saved).ok, true)
+	assert.deepEqual(
+		writes.map((w) => w.scale),
+		[120, 140],
+	)
+})
+
 test("flush waits for queued writes and saves the latest state last", async () => {
 	let release_first
 	let started = 0
@@ -447,12 +504,15 @@ test("flush waits for queued writes and saves the latest state last", async () =
 				release_first = resolve
 			})
 	})
+
 	options.scale.set(120)
 	const first = flush()
 	await tick()
+
 	options.scale.set(140)
 	const second = flush()
 	assert.equal(started, 1)
+
 	release_first()
 	assert.equal((await first).ok, true)
 	assert.equal((await second).ok, true)
@@ -472,6 +532,7 @@ test("a failed save reports its reason and a later edit retries", async () => {
 	const failed = await flush()
 	assert.equal(failed.ok, false)
 	assert.match(failed.err.message, /disk full/)
+
 	options.scale.set(140)
 	assert.equal((await flush()).ok, true)
 	assert.equal(writes[0].scale, 140)
@@ -519,18 +580,63 @@ test("store recovery logs why the store was unreadable and where it went", async
 		["store.load: Failed to load store", "SyntaxError"],
 		["store.load: Unreadable store moved to /cache/options.json.bad"],
 	])
+
 	logged.length = 0
 	await load_options("[1, 2]")
 	assert.deepEqual(log_heads(), [
 		["store.load: Store does not contain an object"],
 		["store.load: Unreadable store moved to /cache/options.json.bad"],
 	])
+
 	logged.length = 0
 	await load_options("{broken", undefined, { move_fails: true })
 	assert.deepEqual(log_heads(), [
 		["store.load: Failed to load store", "SyntaxError"],
 		["store.load: Failed to set aside unreadable store", "Error"],
 	])
+})
+
+test("a transient preparation failure cannot overwrite unread settings", async () => {
+	const { options, flush, files } = await load_options(
+		{ scale: 150 },
+		undefined,
+		{ fail_once: true },
+	)
+	options.scale.set(125)
+	const saved = await flush()
+	assert.equal(saved.ok, false)
+	assert.equal(saved.err.message, "read-only cache")
+	assert.equal(files.get("/cache/options.json"), '{"scale":150}')
+})
+
+test("a failed creation retry cannot authorize replacement on the next flush", async () => {
+	const path = "/cache/new.json"
+	const { create_store, files, writes } = await load_options({}, undefined, {
+		ensure_failures: [path, path],
+	})
+	const store = create_store(path)
+	store.set("scale", 125)
+	assert.equal((await store.flush()).ok, false)
+	files.set(path, '{"scale":150}')
+	assert.equal((await store.flush()).ok, false)
+	assert.equal(files.get(path), '{"scale":150}')
+	assert.deepEqual(writes, [])
+})
+
+test("a store that could not be created is saved once its path is writable", async () => {
+	const { create_store, files, options } = await load_options({}, undefined, {
+		ensure_failures: ["/cache/new.json"],
+	})
+	assert.equal(options.scale.peek(), 100)
+
+	const store = create_store("/cache/new.json")
+	assert.equal(store.get("scale"), undefined)
+	store.set("scale", 125)
+	assert.equal((await store.flush()).ok, true)
+	assert.equal(
+		files.get("/cache/new.json"),
+		JSON.stringify({ scale: 125 }, null, 2),
+	)
 })
 
 test("an unpreparable store loads defaults and reports every failed save", async () => {
@@ -543,6 +649,7 @@ test("an unpreparable store loads defaults and reports every failed save", async
 	assert.deepEqual(log_heads(), [
 		["store.load: Failed to prepare store", "Error"],
 	])
+
 	logged.length = 0
 	options.scale.set(120)
 	const saved = await flush()
@@ -560,18 +667,49 @@ test("rejected values are logged with the option id", async () => {
 })
 
 test("scale helpers turn percentages into factors", async () => {
-	const { options, ui_scale, surface_scale } = await load_options({
+	const { options, scale_factor } = await load_options({
 		scale: 150,
 	})
-	assert.equal(ui_scale(), 1.5)
+	assert.equal(scale_factor(), 1.5)
+
 	options.scale.set(50)
-	assert.equal(ui_scale(), 0.5)
-	assert.equal(surface_scale(options.dock.scale), 1)
+	assert.equal(scale_factor(), 0.5)
+	assert.equal(scale_factor(options.dock.scale), 1)
+
 	options.dock.scale.set(200)
-	assert.equal(surface_scale(options.dock.scale), 2)
+	assert.equal(scale_factor(options.dock.scale), 2)
+	assert.equal(scale_factor(options.scale), 0.5)
 })
 
-test("options are collected by id and subscriptions follow prefixes", async () => {
+test("shared surface choices keep their configured domains", async () => {
+	const { options, shows_favorites, bar_on_top, slide_for_position } =
+		await load_options({})
+	assert.equal(shows_favorites("both", "launcher"), true)
+	assert.equal(shows_favorites("dock", "launcher"), false)
+	assert.equal(shows_favorites("dock", "dock"), true)
+	assert.equal(bar_on_top("top-center"), true)
+	assert.equal(bar_on_top("bottom-center"), false)
+	assert.equal(slide_for_position("top-center"), 1)
+	assert.equal(slide_for_position("bottom-center"), 2)
+	assert.deepEqual(
+		[...options.bar.position.choices()],
+		["top-center", "bottom-center"],
+	)
+	assert.deepEqual(
+		[...options.quicksettings.position.choices()],
+		["left", "center", "right"],
+	)
+	assert.deepEqual(
+		[...options.datemenu.position.choices()],
+		["left", "center", "right"],
+	)
+	assert.deepEqual(
+		{ ...options.overview.workspaces.bounds() },
+		{ min: 0, max: 16 },
+	)
+})
+
+test("options are collected by id and subscriptions follow selected nodes", async () => {
 	const { options, collect_options, subscribe_options } = await load_options({})
 	const ids = collect_options(options).map((opt) => opt.id)
 	assert.equal(new Set(ids).size, ids.length)
@@ -581,17 +719,24 @@ test("options are collected by id and subscriptions follow prefixes", async () =
 		[...collect_options(options.theme.border).map((opt) => opt.id)],
 		["theme.border.width", "theme.border.opacity"],
 	)
+
 	let calls = 0
-	const dispose = subscribe_options(options, ["theme.border", "scale"], () => {
-		calls++
-	})
+	const dispose = subscribe_options(
+		[options.theme.border, options.scale],
+		() => {
+			calls++
+		},
+	)
 	options.theme.border.width.set(3)
+	options.theme.border.opacity.set(72)
 	options.scale.set(120)
 	options.theme.padding.set(4)
-	assert.equal(calls, 2)
+	assert.equal(calls, 3)
+
 	dispose()
+	options.theme.border.opacity.set(73)
 	options.scale.set(130)
-	assert.equal(calls, 2)
+	assert.equal(calls, 3)
 })
 
 test("deleting the last nested value removes its emptied parents", async () => {

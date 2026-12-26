@@ -5,8 +5,11 @@ export function ok<T>(value: T): result<T> {
 	return { ok: true, value }
 }
 
-export function err(value: unknown): result<never> {
-	return { ok: false, err: value }
+export function err(reason: unknown, cause?: unknown): result<never> {
+	if (typeof reason === "string")
+		return { ok: false, err: new Error(reason, { cause }) }
+
+	return { ok: false, err: reason }
 }
 
 export function attempt<T>(fn: () => T): result<T> {
@@ -27,6 +30,24 @@ export async function attempt_async<T>(
 	}
 }
 
+export function start_async<T>(
+	start: (finish: (finished: result<T>) => void) => void,
+): Promise<result<T>> {
+	return new Promise((resolve) => {
+		const started = attempt(() => start(resolve))
+		if (!started.ok) resolve(started)
+	})
+}
+
+export function confirmed(
+	done: result<boolean | undefined>,
+	failure: string,
+): result<void> {
+	if (!done.ok) return done
+	if (!done.value) return err(failure)
+	return ok(undefined)
+}
+
 export function guard<T>(fn: () => result<T>): result<T> {
 	const attempted = attempt(fn)
 	return attempted.ok ? attempted.value : attempted
@@ -41,19 +62,28 @@ export async function guard_async<T>(
 
 export function log_error<T>(result: result<T>, tag: string): result is ok<T> {
 	if (result.ok) return true
+
 	console.error(tag, result.err)
 	return false
 }
 
+export function log_error_async(
+	pending: Promise<result<unknown>>,
+	tag: string,
+): void {
+	void pending.then((settled) => log_error(settled, tag))
+}
+
 export function unwrap_or<T>(result: result<T>, fallback: T, tag: string): T {
 	if (result.ok) return result.value
+
 	console.error(tag, result.err)
 	return fallback
 }
 
 export function with_context<T>(result: result<T>, message: string): result<T> {
 	if (result.ok) return result
-	return err(new Error(message, { cause: result.err }))
+	return err(message, result.err)
 }
 
 export function log_refusal(

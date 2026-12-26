@@ -1,9 +1,9 @@
-import { createBinding, createComputed, For } from "ags"
+import { createBinding, createMemo, For } from "ags"
 import { Gdk, Gtk } from "ags/gtk4"
 
 import AstalHyprland from "gi://AstalHyprland"
 
-import { match_client_app } from "$lib/apps"
+import { client_identity, match_client_app } from "$lib/app_matching"
 import {
 	close_client,
 	create_client_title_accessor,
@@ -12,11 +12,15 @@ import {
 	focus_client,
 	focus_client_and_toggle_fullscreen,
 } from "$lib/windowing"
-
-import options, { ui_scale } from "$shell/options"
-import { applications } from "$service/apps"
-import { ApplicationIcon, client_identity } from "widget/shared/ApplicationIcon"
 import { client_icon_name } from "$lib/icons"
+
+import { applications } from "$service/application_catalog"
+
+import options, { scale_factor } from "$shell/options"
+
+import { default_icon_size } from "style/runtime_css"
+
+import { ApplicationIcon } from "widget/shared/ApplicationIcon"
 
 export function WindowList() {
 	const clients = create_window_client_list(options.bar.taskbar.exclusive)
@@ -28,19 +32,17 @@ export function WindowList() {
 }
 
 function TaskEntry({ client }: { client: AstalHyprland.Client }) {
-	const catalog = createBinding(applications, "list")
-	const icon = createComputed(() => {
+	const all_apps = createBinding(applications, "list")
+	const icon = createMemo(() => {
 		const identity = client_identity(client)
-		const app = match_client_app(catalog(), identity)
+		const app = match_client_app(all_apps(), identity)
 		return client_icon_name(app?.get_icon_name(), identity.class)
 	})
-	const icon_size = createComputed(() =>
-		Math.max(8, Math.round(16 * ui_scale())),
-	)
+
+	const icon_size = createMemo(() => default_icon_size(scale_factor()))
 	const focused = focused_window_client.as(
 		(value) => value?.address === client.address,
 	)
-
 	return (
 		<button
 			class="task"

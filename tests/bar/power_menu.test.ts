@@ -1,19 +1,24 @@
 import assert from "node:assert/strict"
-import test, { mock } from "node:test"
+import test, { type TestContext } from "node:test"
+
 import { load_module } from "../load_module.ts"
 import {
-	accessor,
-	with_node,
-	create_state,
-	jsx_runtime,
-	make,
+	create_jsx,
+	gnim,
+	mount,
 	nodes,
+	revealer_transitions,
 	tick,
 } from "../helpers.ts"
 
 function fake_window(log: string[], name: string) {
 	return {
 		visible: false,
+		requested: false,
+		set_requested_visible(value) {
+			this.requested = value
+			this.show()
+		},
 		is_visible() {
 			return this.visible
 		},
@@ -28,21 +33,35 @@ function fake_window(log: string[], name: string) {
 	}
 }
 
-async function power_fixture({
-	layout = "line",
-	exec = async (_command: string) => "",
-} = {}) {
+async function power_fixture(
+	t: TestContext,
+	{ layout = "line", exec = async (_command: string) => "" } = {},
+) {
 	const log: string[] = []
 	const errors: unknown[][] = []
 	const windows = {
 		verification: fake_window(log, "verification") as any,
 		powermenu: fake_window(log, "powermenu"),
 	}
-	mock.method(console, "error", (...args) => errors.push(args))
+	t.mock.method(console, "error", (...args) => {
+		if (!String(args[0]).includes("ExperimentalWarning")) errors.push(args)
+	})
+	const roots: { dispose: () => void }[] = []
+	const focused: unknown[] = []
+	t.after(() => {
+		for (const root of roots) root.dispose()
+	})
+	const [layout_state, set_layout] = gnim.createState(layout)
+	const jsx = create_jsx((type, props) => ({
+		type,
+		props,
+		grab_focus: () => focused.push(type),
+	}))
+
 	const module = await load_module("widget/PowerMenu/index.tsx", {
 		ags: {
-			createState: create_state,
-			With: with_node,
+			createState: gnim.createState,
+			With: gnim.With,
 		},
 		"ags/process": {
 			execAsync: (command) => {
@@ -53,17 +72,17 @@ async function power_fixture({
 		"ags/gtk4": {
 			Gtk: {
 				Align: { END: 2 },
-				RevealerTransitionType: { CROSSFADE: 8 },
+				RevealerTransitionType: revealer_transitions,
 				Orientation: { HORIZONTAL: 0, VERTICAL: 1 },
 			},
 		},
-		"ags/gtk4/jsx-runtime": jsx_runtime,
+		"ags/gtk4/jsx-runtime": jsx,
 		"$lib/app": { default: { get_window: (name) => windows[name] ?? null } },
 		"widget/shared/PopupWindow": {
-			PopupWindow: (props) => make("popup", props),
+			PopupWindow: (props) => jsx.jsx("popup", props),
 		},
 		"widget/Bar/components/PanelButton": {
-			PanelButton: (props) => make("panel", props),
+			PanelButton: (props) => jsx.jsx("panel", props),
 		},
 		"$lib/icons": {
 			default: {
@@ -78,26 +97,42 @@ async function power_fixture({
 		"$shell/options": {
 			default: {
 				powermenu: {
-					layout: accessor(() => layout),
-					labels: accessor(() => true),
-					sleep: accessor(() => "systemctl suspend"),
-					reboot: accessor(() => "systemctl reboot"),
-					logout: accessor(() => "logout"),
-					shutdown: accessor(() => "shutdown now"),
+					layout: layout_state,
+					labels: gnim.createState(true)[0],
+					sleep: gnim.createState("systemctl suspend")[0],
+					reboot: gnim.createState("systemctl reboot")[0],
+					logout: gnim.createState("logout")[0],
+					shutdown: gnim.createState("shutdown now")[0],
 				},
 			},
 			scaled: (value) => value,
 		},
 	})
-	const modal = module.PowerMenu.VerificationModal()
+
+	const mounted = mount(() => module.PowerMenu.VerificationModal())
+	roots.push(mounted)
+	const modal = mounted.tree
 	const [cancel, confirm] = nodes(modal, "button")
 	const [title, description] = nodes(modal, "label")
 	return {
 		module,
+		set_layout,
+		mount_window: () => {
+			const root = mount(() => module.PowerMenu.Window())
+			roots.push(root)
+			return root.tree
+		},
+		mount_button: () => {
+			const root = mount(() => module.PowerMenu.Button())
+			roots.push(root)
+			return root.tree
+		},
 		windows,
 		log,
+		focused,
 		errors,
 		modal,
+		dispose_modal: mounted.dispose,
 		cancel,
 		confirm,
 		title,
@@ -105,121 +140,163 @@ async function power_fixture({
 	}
 }
 
-test.afterEach(() => mock.restoreAll())
-
-test("the menu lays out its four actions by the configured layout", async () => {
-	const line = await power_fixture({ layout: "line" })
-	const menu = line.module.PowerMenu.Window()
-	assert.equal(menu.props.name, "powermenu")
-	assert.equal(menu.props.transitionType, 8)
-	assert.equal(menu.props.children.props.class(), "powermenu horizontal line")
-	const labels = nodes(menu, "label").map((node) => node.props.label)
+test("the menu lays out its four actions by the configured layout", async (t) => {
+	const line = await power_fixture(t, { layout: "line" })
+	const menu = line.mount_window()
+	assert.equal(menu.name, "powermenu")
+	assert.equal(menu.transition_type, revealer_transitions.CROSSFADE)
+	assert.deepEqual(nodes(menu, "box")[0].cssClasses, [
+		"powermenu",
+		"horizontal",
+		"line",
+	])
+	const labels = nodes(menu, "label").map((node) => node.label)
 	assert.deepEqual(labels, ["Shutdown", "Log Out", "Reboot", "Sleep"])
-	const rows = nodes(menu, "box").filter((node) => node.props.homogeneous)
+	const rows = nodes(menu, "box").filter((node) => node.homogeneous)
 	assert.equal(rows.length, 1)
-	assert.equal(rows[0].props.orientation, 0)
-
-	const grid = await power_fixture({ layout: "box" })
-	const boxed = grid.module.PowerMenu.Window()
-	const columns = nodes(boxed, "box").filter(
-		(node) =>
-			node.props.orientation === 1 && nodes(node, "button").length === 2,
+	assert.equal(rows[0].orientation, 0)
+	line.set_layout("box")
+	assert.deepEqual(nodes(menu, "box")[0].cssClasses, [
+		"powermenu",
+		"horizontal",
+		"box",
+	])
+	assert.equal(
+		nodes(menu, "box").some((node) => node === rows[0]),
+		false,
 	)
 	assert.deepEqual(
-		columns.map((column) =>
-			nodes(column, "label").map((node) => node.props.label),
-		),
+		nodes(menu, "box")
+			.filter(
+				(node) => node.orientation === 1 && nodes(node, "button").length === 2,
+			)
+			.map((node) => nodes(node, "label").map((label) => label.label)),
 		[
 			["Shutdown", "Log Out"],
 			["Reboot", "Sleep"],
 		],
 	)
-	const unknown = await power_fixture({ layout: "other" })
-	assert.equal(nodes(unknown.module.PowerMenu.Window(), "button").length, 0)
 
-	const button = line.module.PowerMenu.Button()
-	assert.equal(button.props.target_window, "powermenu")
+	const grid = await power_fixture(t, { layout: "box" })
+	const boxed = grid.mount_window()
+	const columns = nodes(boxed, "box").filter(
+		(node) => node.orientation === 1 && nodes(node, "button").length === 2,
+	)
+	assert.deepEqual(
+		columns.map((column) => nodes(column, "label").map((node) => node.label)),
+		[
+			["Shutdown", "Log Out"],
+			["Reboot", "Sleep"],
+		],
+	)
+
+	const unknown = await power_fixture(t, { layout: "other" })
+	assert.equal(nodes(unknown.mount_window(), "button").length, 0)
+
+	const button = line.mount_button()
+	assert.equal(button.target_window, "powermenu")
 })
 
-test("an action button asks for confirmation once", async () => {
-	const f = await power_fixture()
-	const menu = f.module.PowerMenu.Window()
-	nodes(menu, "button")[2].props.onClicked()
-	assert.equal(f.title.props.label(), "Reboot")
-	assert.equal(f.description.props.label(), "Confirm action")
-	assert.deepEqual(f.log, ["verification.show"])
-	f.module.PowerMenu.request_action_confirmation("sleep")
-	assert.equal(f.title.props.label(), "Reboot")
-	assert.deepEqual(f.log, ["verification.show"])
+test("an action button asks for confirmation once", async (t) => {
+	const fixture = await power_fixture(t)
+	const menu = fixture.mount_window()
+	nodes(menu, "button")[2].emit("clicked")
+	assert.equal(fixture.title.label, "Reboot")
+	assert.equal(fixture.description.label, "Confirm action")
+	assert.deepEqual(fixture.log, ["verification.show"])
+
+	fixture.module.PowerMenu.request_action_confirmation("sleep")
+	assert.equal(fixture.title.label, "Reboot")
+	assert.deepEqual(fixture.log, ["verification.show"])
 })
 
-test("confirmation is skipped without a verification window", async () => {
-	const f = await power_fixture()
-	f.windows.verification = null
-	f.module.PowerMenu.request_action_confirmation("sleep")
-	assert.equal(f.title.props.label(), "")
+test("confirmation is skipped without a verification window", async (t) => {
+	const fixture = await power_fixture(t)
+	fixture.windows.verification = null
+	fixture.module.PowerMenu.request_action_confirmation("sleep")
+	assert.equal(fixture.title.label, "")
 })
 
-test("confirming runs the configured command after closing both windows", async () => {
-	const f = await power_fixture()
-	f.module.PowerMenu.request_action_confirmation("shutdown")
-	f.log.length = 0
-	await f.confirm.props.onClicked()
-	assert.deepEqual(f.log, [
+test("confirming runs the configured command after closing both windows", async (t) => {
+	const fixture = await power_fixture(t)
+	fixture.module.PowerMenu.request_action_confirmation("shutdown")
+	fixture.log.length = 0
+	fixture.confirm.emit("clicked")
+	await tick()
+	assert.deepEqual(fixture.log, [
 		"verification.hide",
 		"powermenu.hide",
 		"exec:shutdown now",
 	])
-	assert.equal(f.confirm.props.sensitive(), true)
-	assert.equal(f.errors.length, 0)
+	assert.equal(fixture.confirm.sensitive, true)
+	assert.equal(fixture.errors.length, 0)
 })
 
-test("a failed command is logged and the confirmation reopens with the error", async () => {
+test("a failed command is logged and the confirmation reopens with the error", async (t) => {
 	let finish: (value: unknown) => void = () => {}
-	const f = await power_fixture({
+	const fixture = await power_fixture(t, {
 		exec: () =>
 			new Promise((_resolve, reject) => {
 				finish = reject
 			}),
 	})
-	f.module.PowerMenu.request_action_confirmation("reboot")
-	f.log.length = 0
-	const pending = f.confirm.props.onClicked()
-	assert.equal(f.confirm.props.sensitive(), false)
-	assert.equal(f.cancel.props.sensitive(), false)
-	await f.confirm.props.onClicked()
-	assert.equal(f.log.filter((entry) => entry.startsWith("exec")).length, 1)
-	f.module.PowerMenu.request_action_confirmation("sleep")
-	assert.equal(f.title.props.label(), "Reboot")
-	finish(new Error("denied"))
-	await pending
-	assert.equal(f.errors.length, 1)
-	assert.equal(f.errors[0][0], "powermenu.reboot: Failed to run action")
-	assert.equal((f.errors[0][1] as Error).message, "denied")
+
+	fixture.module.PowerMenu.request_action_confirmation("reboot")
+	fixture.log.length = 0
+	fixture.confirm.emit("clicked")
+	await tick()
+	assert.equal(fixture.confirm.sensitive, false)
+	assert.equal(fixture.cancel.sensitive, false)
+
+	fixture.confirm.emit("clicked")
+	await tick()
 	assert.equal(
-		f.description.props.label(),
+		fixture.log.filter((entry) => entry.startsWith("exec")).length,
+		1,
+	)
+
+	fixture.module.PowerMenu.request_action_confirmation("sleep")
+	assert.equal(fixture.title.label, "Reboot")
+
+	fixture.windows.verification.visible = true
+	finish(new Error("denied"))
+	await tick()
+	assert.equal(fixture.errors.length, 1)
+	assert.equal(fixture.errors[0][0], "powermenu.reboot: Failed to run action")
+	assert.equal((fixture.errors[0][1] as Error).message, "denied")
+	assert.equal(
+		fixture.description.label,
 		"Could not reboot. Check the shell log.",
 	)
-	assert.equal(f.log.at(-1), "verification.show")
-	assert.equal(f.confirm.props.sensitive(), true)
-	f.module.PowerMenu.request_action_confirmation("sleep")
-	assert.equal(f.title.props.label(), "Reboot")
-	f.windows.verification.visible = false
-	f.module.PowerMenu.request_action_confirmation("sleep")
-	assert.equal(f.description.props.label(), "Confirm action")
+	assert.equal(fixture.log.at(-1), "verification.show")
+	assert.equal(fixture.windows.verification.requested, true)
+	assert.equal(fixture.confirm.sensitive, true)
+
+	fixture.module.PowerMenu.request_action_confirmation("sleep")
+	assert.equal(fixture.title.label, "Reboot")
+
+	fixture.windows.verification.visible = false
+	fixture.module.PowerMenu.request_action_confirmation("sleep")
+	assert.equal(fixture.description.label, "Confirm action")
 	await tick()
 })
 
-test("confirm without a selected action does nothing and cancel hides", async () => {
-	const f = await power_fixture()
-	await f.confirm.props.onClicked()
-	assert.deepEqual(f.log, [])
-	f.cancel.props.onClicked()
-	assert.deepEqual(f.log, ["verification.hide"])
-	const focused: string[] = []
-	f.cancel.props.$({ grab_focus: () => focused.push("cancel") })
-	f.modal.props.onNotifyVisible({ visible: false })
-	assert.deepEqual(focused, [])
-	f.modal.props.onNotifyVisible({ visible: true })
-	assert.deepEqual(focused, ["cancel"])
+test("confirm without a selected action does nothing and cancel hides", async (t) => {
+	const fixture = await power_fixture(t)
+	fixture.confirm.emit("clicked")
+	await tick()
+	assert.deepEqual(fixture.log, [])
+
+	fixture.cancel.emit("clicked")
+	assert.deepEqual(fixture.log, ["verification.hide"])
+
+	fixture.modal.emit("notify::visible")
+	assert.deepEqual(fixture.focused, [])
+
+	fixture.modal.visible = true
+	fixture.modal.emit("notify::visible")
+	assert.deepEqual(fixture.focused, ["button"])
+	fixture.dispose_modal()
+	fixture.cancel.emit("clicked")
+	assert.deepEqual(fixture.log, ["verification.hide"])
 })

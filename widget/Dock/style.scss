@@ -1,3 +1,5 @@
+@use "../../style/base" as *;
+
 window#dock-left,
 window#dock-bottom {
 	all: unset;
@@ -24,35 +26,31 @@ window#dock-bottom .dock-container {
 	margin: 0;
 	--dock-pad: calc(var(--padding) * var(--dock-scale, 1));
 	--dock-space: calc(var(--spacing) * var(--dock-scale, 1));
-	--dock-icon-gap: var(--dock-pad-inline);
+	--dock-px: calc(1px * var(--scale, 1) * var(--dock-scale, 1));
+	--dock-inset: calc(var(--dock-pad) * 0.375);
 	--dock-separator-gap: calc(var(--dock-space) * 1.5);
 	--dock-separator-size: calc(var(--dock-space) * 4);
-	--dock-pad-block: calc(var(--dock-pad) * 0.375);
-	--dock-pad-inline: calc(var(--dock-pad) * 0.375);
-	--dock-pad-block-vertical: calc(var(--dock-pad) * 0.375);
-	--dock-pad-inline-vertical: calc(var(--dock-pad) * 0.375);
-	--dock-icon-padding: calc(var(--dock-pad) * 0.375);
-	--dock-hover-offset: calc(2px * var(--dock-scale, 1));
+	--dock-hover-offset: calc(2 * var(--dock-px));
 	--dock-radius: calc(var(--radius) * 2.3 * var(--dock-scale, 1));
 	--dock-icon-radius: calc(var(--radius) * 0.8 * var(--dock-scale, 1));
 	--dock-image-radius: calc(var(--radius) * 0.6 * var(--dock-scale, 1));
 
 	background-color: var(--bg);
 	backdrop-filter: var(--backdrop-filter);
+	padding: var(--dock-inset);
 	border-radius: var(--dock-radius);
 	border: var(--border-width) solid var(--surface-edge-color);
 	box-shadow:
-		0 0 5px 0 var(--shadow-color),
-		var(--neu-widget-highlight),
-		var(--neu-widget-shadow);
+		0 0 calc(5 * var(--dock-px)) 0 var(--shadow-color),
+		$widget-relief;
 	transition: var(--transition);
 
 	.dock-icon {
-		margin: 0 var(--dock-icon-gap);
+		margin: 0 var(--dock-inset);
 
 		.app-button {
 			all: unset;
-			padding: var(--dock-icon-padding);
+			padding: var(--dock-inset);
 			border-radius: var(--dock-icon-radius);
 			transition: all 200ms cubic-bezier(0.23, 1, 0.32, 1);
 
@@ -64,13 +62,12 @@ window#dock-bottom .dock-container {
 
 		.window-dots {
 			.window-dot {
-				min-width: calc(5px * var(--dock-scale, 1));
-				min-height: calc(5px * var(--dock-scale, 1));
+				min-width: calc(5 * var(--dock-px));
+				min-height: calc(5 * var(--dock-px));
 				border-radius: 50%;
 				background: var(--fg);
 				opacity: 0.45;
-				margin: calc(2px * var(--dock-scale, 1))
-					calc(2px * var(--dock-scale, 1)) 0;
+				margin: calc(2 * var(--dock-px)) calc(2 * var(--dock-px)) 0;
 
 				&.focused {
 					background: var(--primary-bg);
@@ -80,44 +77,48 @@ window#dock-bottom .dock-container {
 		}
 	}
 
-	.dock-icon.dock-horizontal .app-button:hover {
-		transform: translateY(calc(0px - var(--dock-hover-offset)));
-	}
+	.dock-icon {
+		&.dock-horizontal .app-button {
+			&:hover {
+				transform: translateY(calc(0px - var(--dock-hover-offset)));
+			}
 
-	.dock-icon.dock-horizontal .app-button:active {
-		transform: translateY(0) scale(0.98);
-	}
+			&:active {
+				transform: translateY(0) scale(0.98);
+			}
 
-	.dock-icon.dock-horizontal .app-button.launching {
-		animation: subtle-jump 250ms ease-out;
-	}
+			&.launching {
+				animation: subtle-jump 250ms ease-out;
+			}
+		}
 
-	.dock-icon.dock-vertical .app-button:hover {
-		transform: translateX(var(--dock-hover-offset));
-	}
+		&.dock-vertical .app-button {
+			&:hover {
+				transform: translateX(var(--dock-hover-offset));
+			}
 
-	.dock-icon.dock-vertical .app-button:active {
-		transform: translateX(0) scale(0.98);
-	}
+			&:active {
+				transform: translateX(0) scale(0.98);
+			}
 
-	.dock-icon.dock-vertical .app-button.launching {
-		animation: subtle-jump-right 250ms ease-out;
+			&.launching {
+				animation: subtle-jump-right 250ms ease-out;
+			}
+		}
 	}
 
 	.dock-separator {
-		min-width: 1px;
+		min-width: max(1px, var(--dock-px));
 		min-height: var(--dock-separator-size);
 		margin: calc(var(--dock-space) * 1.25) 0;
 		margin-left: var(--dock-separator-gap);
-		border-radius: 1px;
-		background-color: color-mix(in srgb, var(--fg) 20%, transparent);
+		border-radius: max(1px, var(--dock-px));
+		background-color: fg-alpha(20%);
 	}
 }
 
 window#dock-left .dock-container.dock-horizontal,
 window#dock-bottom .dock-container.dock-horizontal {
-	padding: var(--dock-pad-block) var(--dock-pad-inline);
-
 	.dock-separator {
 		min-height: calc(var(--dock-pad) * 2);
 		margin-top: 0;
@@ -127,35 +128,33 @@ window#dock-bottom .dock-container.dock-horizontal {
 	.dock-icon .app-button {
 		padding-left: 0;
 		padding-right: 0;
-		margin-bottom: calc(7px * var(--dock-scale, 1));
+		margin-bottom: calc(7 * var(--dock-px));
 	}
 
 	.dock-icon .window-dots:last-child {
-		margin-top: calc(-7px * var(--dock-scale, 1));
+		margin-top: calc(-7 * var(--dock-px));
 	}
 }
 
 window#dock-left .dock-container.dock-vertical,
 window#dock-bottom .dock-container.dock-vertical {
-	padding: var(--dock-pad-block-vertical) var(--dock-pad-inline-vertical);
-
 	.dock-icon {
-		margin: var(--dock-icon-gap) 0;
+		margin: var(--dock-inset) 0;
 	}
 
 	.dock-icon .app-button {
 		padding-top: 0;
 		padding-bottom: 0;
-		margin-left: calc(7px * var(--dock-scale, 1));
+		margin-left: calc(7 * var(--dock-px));
 	}
 
 	.dock-icon .window-dots:first-child {
-		margin-right: calc(-7px * var(--dock-scale, 1));
+		margin-right: calc(-7 * var(--dock-px));
 	}
 
 	.dock-separator {
 		min-width: var(--dock-separator-size);
-		min-height: 1px;
+		min-height: max(1px, var(--dock-px));
 		margin: 0 calc(var(--dock-space) * 1.25);
 		margin-top: var(--dock-separator-gap);
 	}
@@ -166,7 +165,7 @@ window#dock-bottom .dock-container.dock-vertical {
 		transform: translateY(0);
 	}
 	30% {
-		transform: translateY(-8px);
+		transform: translateY(calc(-8 * var(--dock-px)));
 	}
 	100% {
 		transform: translateY(0);
@@ -178,7 +177,7 @@ window#dock-bottom .dock-container.dock-vertical {
 		transform: translateX(0);
 	}
 	30% {
-		transform: translateX(8px);
+		transform: translateX(calc(8 * var(--dock-px)));
 	}
 	100% {
 		transform: translateX(0);

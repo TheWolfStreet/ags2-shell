@@ -1,24 +1,34 @@
-import { Accessor, createBinding, createComputed, createState } from "ags"
-import { Gtk } from "ags/gtk4"
-import { timeout } from "$lib/time"
+import {
+	type Accessor,
+	createBinding,
+	createComputed,
+	createMemo,
+	createState,
+} from "ags"
+import { Astal, Gdk, Gtk } from "ags/gtk4"
 
 import AstalApps from "gi://AstalApps"
 import AstalHyprland from "gi://AstalHyprland"
 
+import { timeout } from "$lib/time"
 import icons, { client_icon_name } from "$lib/icons"
-import { log_error } from "$lib/result"
+import { log_error_async } from "$lib/result"
 import {
 	close_client,
 	create_window_client_list,
-	dispatch_client_button_action,
 	focused_window_client,
 	focus_client,
 	focus_client_and_toggle_fullscreen,
 } from "$lib/windowing"
-import { launch_app, match_client_app } from "$lib/apps"
-import { applications } from "$service/apps"
-import options from "$shell/options"
-import { ApplicationIcon, client_identity } from "widget/shared/ApplicationIcon"
+import { client_identity, match_client_app } from "$lib/app_matching"
+import { launch_app } from "$lib/app_launch"
+
+import { applications } from "$service/application_catalog"
+
+import options, { shows_favorites } from "$shell/options"
+
+import { ApplicationIcon } from "widget/shared/ApplicationIcon"
+import type { position } from "widget/shared/PopupWindow"
 
 import * as Trash from "./trash"
 
@@ -37,77 +47,112 @@ type dock_item =
 
 const { HORIZONTAL, VERTICAL } = Gtk.Orientation
 const { CENTER } = Gtk.Align
+const { TOP, BOTTOM, LEFT, RIGHT } = Astal.WindowAnchor
+const launch_animation_ms = 250
 
-type running_groups = {
-	groups: Map<string, AstalHyprland.Client[]>
-	matched_apps: Map<string, AstalApps.Application | null | undefined>
+export const side_config: Record<
+	dock_side,
+	{
+		anchor: Astal.WindowAnchor
+		layout: position
+		orientation: Gtk.Orientation
+		cross_orientation: Gtk.Orientation
+		class: string
+		dots_first: boolean
+	}
+> = {
+	left: {
+		anchor: LEFT | TOP | BOTTOM,
+		layout: "center-left",
+		orientation: VERTICAL,
+		cross_orientation: HORIZONTAL,
+		class: "dock-vertical",
+		dots_first: true,
+	},
+	bottom: {
+		anchor: BOTTOM | LEFT | RIGHT,
+		layout: "bottom-center",
+		orientation: HORIZONTAL,
+		cross_orientation: VERTICAL,
+		class: "dock-horizontal",
+		dots_first: false,
+	},
 }
 
-export function side_class(side: dock_side) {
-	if (side === "left") return "dock-vertical"
-	return "dock-horizontal"
+type running_group = {
+	clients: AstalHyprland.Client[]
+	app: AstalApps.Application | null
 }
 
 function app_entry(app: AstalApps.Application | null | undefined) {
 	return app?.get_entry() ?? null
 }
 
+type client_match = { app_class: string; match: AstalApps.Application | null }
+
 function group_running_clients(
 	running: AstalHyprland.Client[],
-	catalog: AstalApps.Application[],
-): running_groups {
-	const groups = new Map<string, AstalHyprland.Client[]>()
-	const matched_apps = new Map<
-		string,
-		AstalApps.Application | null | undefined
-	>()
+): Map<string, running_group> {
+	const { catalog, matches } = catalog_matches()
+	const groups = new Map<string, running_group>()
+
 	for (const client of running) {
-		const identity = client_identity(client)
-		const app_class = identity.class
-		const group = groups.get(app_class)
-		if (group) group.push(client)
-		else groups.set(app_class, [client])
-		const match = match_client_app(catalog, identity)
-		if (!matched_apps.has(app_class)) {
-			matched_apps.set(app_class, match)
-			continue
+		let resolved = matches.get(client)
+		if (!resolved) {
+			resolved = createMemo(() => {
+				const identity = client_identity(client)
+				return {
+					app_class: identity.class,
+					match: match_client_app(catalog, identity),
+				}
+			})
+			matches.set(client, resolved)
 		}
-		if (app_entry(matched_apps.get(app_class)) !== app_entry(match))
-			matched_apps.set(app_class, undefined)
+
+		const { app_class, match } = resolved()
+		const group = groups.get(app_class)
+		if (group) {
+			group.clients.push(client)
+			if (app_entry(group.app) !== app_entry(match)) group.app = null
+		} else {
+			groups.set(app_class, { clients: [client], app: match })
+		}
 	}
-	return { groups, matched_apps }
+	return groups
 }
 
-function group_item(
-	app_class: string,
-	clients: AstalHyprland.Client[],
-	matched_apps: running_groups["matched_apps"],
-): dock_item {
+function group_item(app_class: string, group: running_group): dock_item {
 	return {
 		kind: "group",
-		clients,
+		clients: group.clients,
 		app_class,
-		icon: matched_apps.get(app_class)?.get_icon_name() || undefined,
+		icon: group.app?.get_icon_name() || undefined,
 	}
 }
 
 function favorite_items(
 	favorites: AstalApps.Application[],
-	{ groups, matched_apps }: running_groups,
+	groups: Map<string, running_group>,
 ): dock_item[] {
 	const items: dock_item[] = []
+	if (!favorites.length) return items
+
+	const by_entry = new Map<string, string>()
+	for (const [app_class, group] of groups) {
+		const entry = group.app?.get_entry()
+		if (entry && !by_entry.has(entry)) by_entry.set(entry, app_class)
+	}
+
 	for (const favorite of favorites) {
-		const matching_group = [...groups].find(
-			([app_class]) =>
-				matched_apps.get(app_class)?.get_entry() === favorite.get_entry(),
-		)
-		if (!matching_group) {
+		const entry = favorite.get_entry()
+		const app_class = by_entry.get(entry)
+		if (app_class === undefined) {
 			items.push({ kind: "favorite", app: favorite })
 			continue
 		}
-		const [app_class, clients] = matching_group
-		items.push(group_item(app_class, clients, matched_apps))
-		groups.delete(app_class)
+
+		items.push(group_item(app_class, groups.get(app_class)!))
+		by_entry.delete(entry)
 	}
 	return items
 }
@@ -126,39 +171,65 @@ function same_item(item: dock_item, previous: dock_item) {
 	)
 }
 
-function shows_favorites(location: string) {
-	return location === "dock" || location === "both"
+const running_clients = create_window_client_list(options.bar.taskbar.exclusive)
+const favorite_apps = createBinding(applications, "favorites")
+const all_apps = createBinding(applications, "list")
+
+const catalog_matches = createComputed(() => ({
+	catalog: all_apps(),
+	matches: new WeakMap<AstalHyprland.Client, Accessor<client_match>>(),
+}))
+
+const raw_items = createComputed((): dock_item[] => {
+	if (options.taskbar.location() !== "dock") return []
+
+	const running = running_clients()
+	const groups = group_running_clients(running)
+	const items: dock_item[] = []
+
+	if (shows_favorites(options.favorites.location(), "dock"))
+		items.push(...favorite_items(favorite_apps(), groups))
+	const pinned_classes = new Set(
+		items.flatMap((item) => (item.kind === "group" ? [item.app_class] : [])),
+	)
+	for (const [app_class, group] of groups) {
+		if (pinned_classes.has(app_class)) continue
+		items.push(group_item(app_class, group))
+	}
+
+	if (options.dock.trash()) {
+		if (items.length > 0) items.push({ kind: "separator" })
+		items.push({ kind: "trash" })
+	}
+	return items
+})
+
+function item_key(item: dock_item) {
+	if (item.kind === "group") return "group:" + item.app_class
+	if (item.kind === "favorite") return item.app
+	return item.kind
 }
 
-export function create_dock_items(is_dock_location: Accessor<boolean>) {
-	const running_clients = create_window_client_list(
-		options.bar.taskbar.exclusive,
-	)
-	const favorite_apps = createBinding(applications, "favorites")
-	const all_apps = createBinding(applications, "list")
+export function create_dock_items() {
 	let previous_items: dock_item[] = []
-
-	return createComputed((): dock_item[] => {
-		const running = is_dock_location() ? running_clients() : []
-		const grouped = group_running_clients(running, all_apps())
-		const items: dock_item[] = []
-		if (shows_favorites(options.favorites.location()))
-			items.push(...favorite_items(favorite_apps(), grouped))
-		for (const [app_class, clients] of grouped.groups)
-			items.push(group_item(app_class, clients, grouped.matched_apps))
-		if (options.dock.trash()) {
-			if (items.length > 0) items.push({ kind: "separator" })
-			items.push({ kind: "trash" })
-		}
-
-		const stable_items = items.map((item, index) => {
-			const previous = previous_items[index]
-			if (previous && same_item(item, previous)) return previous
-			return item
-		})
-		previous_items = stable_items
-		return stable_items
-	})
+	return createMemo(
+		() => {
+			const by_key = new Map(
+				previous_items.map((item) => [item_key(item), item]),
+			)
+			const stable_items = raw_items().map((item) => {
+				const previous = by_key.get(item_key(item))
+				if (previous && same_item(item, previous)) return previous
+				return item
+			})
+			previous_items = stable_items
+			return stable_items
+		},
+		{
+			equals: (a, b) =>
+				a.length === b.length && a.every((item, index) => item === b[index]),
+		},
+	)
 }
 
 function DockIconBox({
@@ -170,8 +241,8 @@ function DockIconBox({
 }) {
 	return (
 		<box
-			class={`dock-icon ${side_class(side)}`}
-			orientation={side === "left" ? HORIZONTAL : VERTICAL}
+			class={`dock-icon ${side_config[side].class}`}
+			orientation={side_config[side].cross_orientation}
 			halign={CENTER}
 		>
 			{children}
@@ -180,33 +251,31 @@ function DockIconBox({
 }
 
 function GroupedIcon({
-	clients,
-	app_class,
-	icon_name,
+	group,
 	icon_size,
 	side,
 }: {
-	clients: AstalHyprland.Client[]
-	app_class: string
-	icon_name?: string
+	group: Extract<dock_item, { kind: "group" }>
 	icon_size: Accessor<number>
 	side: dock_side
 }) {
+	const { clients, app_class } = group
 	const is_focused = focused_window_client.as(
 		(current_client) =>
 			current_client != null &&
 			clients.some((client) => client.address === current_client.address),
 	)
+
 	const tooltip_text =
 		clients.length === 1
-			? clients[0].get_title() || app_class
+			? createBinding(clients[0], "title").as((title) => title || app_class)
 			: `${app_class} (${clients.length} windows)`
 
 	function window_dots() {
 		return (
 			<box
 				class="window-dots"
-				orientation={side === "left" ? VERTICAL : HORIZONTAL}
+				orientation={side_config[side].orientation}
 				halign={CENTER}
 				valign={CENTER}
 			>
@@ -230,29 +299,28 @@ function GroupedIcon({
 			: -1
 		void focus_client(clients[(current_index + 1) % clients.length])
 	}
-
 	return (
 		<DockIconBox side={side}>
-			{side === "left" ? window_dots() : <></>}
+			{side_config[side].dots_first ? window_dots() : <></>}
 			<button class="app-button" tooltipText={tooltip_text} canFocus={false}>
 				<Gtk.GestureClick
 					button={0}
 					onPressed={(gesture) => {
-						dispatch_client_button_action(gesture.get_current_button(), {
-							primary: focus_next,
-							secondary: () => focus_client_and_toggle_fullscreen(clients[0]),
-							middle: () =>
-								clients.forEach((client) => void close_client(client)),
-						})
+						const button = gesture.get_current_button()
+						if (button === Gdk.BUTTON_PRIMARY) focus_next()
+						if (button === Gdk.BUTTON_SECONDARY)
+							void focus_client_and_toggle_fullscreen(clients[0])
+						if (button === Gdk.BUTTON_MIDDLE)
+							for (const client of clients) void close_client(client)
 						gesture.reset()
 					}}
 				/>
 				<ApplicationIcon
-					icon={client_icon_name(icon_name, app_class)}
+					icon={client_icon_name(group.icon, app_class)}
 					size={icon_size}
 				/>
 			</button>
-			{side === "bottom" ? window_dots() : <></>}
+			{side_config[side].dots_first ? <></> : window_dots()}
 		</DockIconBox>
 	)
 }
@@ -277,10 +345,11 @@ function FavoriteIcon({
 				canFocus={false}
 				onClicked={() => {
 					set_launching(true)
-					void launch_app(favorite).then((launched) =>
-						log_error(launched, "dock: Could not launch application"),
+					log_error_async(
+						launch_app(favorite),
+						"dock: Could not launch application",
 					)
-					timeout(250, () => set_launching(false))
+					timeout(launch_animation_ms, () => set_launching(false))
 				}}
 			>
 				<ApplicationIcon icon={favorite.get_icon_name()} size={icon_size} />
@@ -325,15 +394,7 @@ export function render_dock_item(
 ) {
 	switch (item.kind) {
 		case "group":
-			return (
-				<GroupedIcon
-					clients={item.clients}
-					app_class={item.app_class}
-					icon_name={item.icon}
-					icon_size={icon_size}
-					side={side}
-				/>
-			)
+			return <GroupedIcon group={item} icon_size={icon_size} side={side} />
 		case "favorite":
 			return <FavoriteIcon app={item.app} icon_size={icon_size} side={side} />
 		case "trash":

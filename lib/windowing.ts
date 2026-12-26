@@ -1,30 +1,26 @@
+import app from "$lib/app"
+
 import {
 	type Accessor,
 	createBinding,
 	createComputed,
 	createMemo,
+	createRoot,
 	createState,
 	onCleanup,
 } from "ags"
 import { Gdk, Gtk } from "ags/gtk4"
-import app from "$lib/app"
-import { idle } from "$lib/time"
 
 import AstalHyprland from "gi://AstalHyprland"
 import giCairo from "cairo"
 
+import { idle } from "$lib/time"
 import { hyprland, hyprland_command } from "$lib/hyprland"
 import { lua_string } from "$lib/lua"
 import { err, log_error, ok, type result } from "$lib/result"
 
-const { BUTTON_PRIMARY, BUTTON_SECONDARY, BUTTON_MIDDLE } = Gdk
-
-export function toggle_window(name: string | undefined) {
-	if (name == undefined) return
-	const win = app.get_window(name)
-	if (win?.visible) win.hide()
-	else win?.show()
-}
+export const fallback_monitor_width = 1920
+export const fallback_monitor_height = 1080
 
 export function ignore_input(widget: Gtk.Window) {
 	widget.get_surface()?.set_input_region(new giCairo.Region())
@@ -32,17 +28,32 @@ export function ignore_input(widget: Gtk.Window) {
 
 export function on_window_toggle(
 	name: string,
-	callback: (window: Gtk.Window) => void,
+	callback: (visible: boolean) => void,
 ) {
 	const handler = app.connect("window-toggled", (_app, window: Gtk.Window) => {
-		if (window.name === name) callback(window)
+		if (window.name === name) callback(window.visible)
 	})
-
 	return () => app.disconnect(handler)
+}
+
+const built_windows = new Set<string>()
+
+export function ensure_window(
+	name: string,
+	build: () => JSX.Element,
+): Gtk.Window | null {
+	const existing = app.get_window(name)
+	if (existing) return existing
+	if (built_windows.has(name)) return null
+
+	const window = createRoot(() => build() as Gtk.Window)
+	built_windows.add(name)
+	return window
 }
 
 export function schedule_monitor_window_release(window?: Gtk.Window | null) {
 	if (!window) return
+
 	window.set_visible(false)
 	idle(() => window.destroy())
 }
@@ -84,12 +95,13 @@ function has_fullscreen_client(monitor: AstalHyprland.Monitor) {
 	)
 }
 
-export function track_monitor_fullscreen(target: Gdk.Monitor) {
+export function create_monitor_fullscreen(target: Gdk.Monitor) {
 	const [fullscreen, set_fullscreen] = createState(false)
 	const sync = () => {
 		const monitor = find_hyprland_monitor(target)
 		set_fullscreen(monitor ? has_fullscreen_client(monitor) : false)
 	}
+
 	const event_handler = hyprland.connect("event", sync)
 	sync()
 	onCleanup(() => hyprland.disconnect(event_handler))
@@ -98,16 +110,37 @@ export function track_monitor_fullscreen(target: Gdk.Monitor) {
 
 const overlay_classes = new Set(["org.kde.kdeconnect.daemon"])
 
-function filter_valid_window_clients(
-	clients: Array<AstalHyprland.Client | null | undefined>,
+function same_clients(
+	previous: AstalHyprland.Client[],
+	next: AstalHyprland.Client[],
 ) {
-	return clients.filter((client): client is AstalHyprland.Client => {
-		if (!client || overlay_classes.has(client.class)) return false
-		const title = client.get_title?.() ?? client.title
-		if (typeof title === "string" && title.length > 0) return true
-		return client.class !== "" && !(client.xwayland && client.floating)
-	})
+	return (
+		previous.length === next.length &&
+		previous.every((client, index) => client === next[index])
+	)
 }
+
+const clients = createBinding(hyprland, "clients")
+
+const eligible_clients = createMemo(
+	() =>
+		(clients() ?? []).filter((client) => {
+			if (!client) return false
+
+			const name = createBinding(client, "class")()
+			if (overlay_classes.has(name)) return false
+			if (
+				name &&
+				!(
+					createBinding(client, "xwayland")() &&
+					createBinding(client, "floating")()
+				)
+			)
+				return true
+			return Boolean(createBinding(client, "title")()?.length)
+		}),
+	{ equals: same_clients },
+)
 
 export const focused_window_client = createBinding(hyprland, "focusedClient")
 
@@ -116,13 +149,14 @@ export function create_client_title_accessor(client: AstalHyprland.Client) {
 	const class_name = createBinding(client, "class")
 	return createComputed(() => {
 		if (title()?.length) return title()
+
 		const name = (class_name() || "Unknown").split(".").pop()!
 		return name.charAt(0).toUpperCase() + name.slice(1).toLowerCase()
 	})
 }
 
 export function get_client_workspace_id(client: AstalHyprland.Client) {
-	return client.workspace?.id ?? client.get_workspace?.()?.id ?? null
+	return client.workspace?.id ?? null
 }
 
 const [client_placement_version, set_client_placement_version] = createState(0)
@@ -134,10 +168,14 @@ function bump_client_placement() {
 
 function install_placement_tracker() {
 	if (placement_handlers.length > 0) return
+
 	placement_handlers = [
 		hyprland.connect("client-moved", bump_client_placement),
 		hyprland.connect("client-added", bump_client_placement),
 		hyprland.connect("client-removed", bump_client_placement),
+		hyprland.connect("event", (_source, name) => {
+			if (name === "resync") bump_client_placement()
+		}),
 	]
 }
 
@@ -155,19 +193,14 @@ export { client_placement_version }
 
 export function create_workspace_clients(workspace_id: number) {
 	install_placement_tracker()
-	const clients = createBinding(hyprland, "clients")
 	return createMemo(
 		() => {
 			client_placement_version()
-			return filter_valid_window_clients(clients() ?? []).filter(
+			return eligible_clients().filter(
 				(client) => get_client_workspace_id(client) === workspace_id,
 			)
 		},
-		{
-			equals: (previous, next) =>
-				previous.length === next.length &&
-				previous.every((client, index) => client === next[index]),
-		},
+		{ equals: same_clients },
 	)
 }
 
@@ -178,27 +211,17 @@ function sort_by_workspace(clients: AstalHyprland.Client[]) {
 	)
 }
 
-function filter_window_clients_for_workspace(
-	clients: AstalHyprland.Client[],
-	focused_workspace_id: number | null | undefined,
-	is_exclusive: boolean,
-) {
-	if (!is_exclusive || focused_workspace_id == null) return clients
-	return clients.filter(
-		(client) => get_client_workspace_id(client) === focused_workspace_id,
-	)
-}
-
 type client_reference = AstalHyprland.Client | string | null | undefined
 
 function client_address(client: client_reference): string {
 	if (typeof client === "string") return client.trim()
-	return String(client?.get_address?.() ?? client?.address ?? "").trim()
+	return (client?.address ?? "").trim()
 }
 
 function client_window(client: client_reference): result<string> {
 	const address = client_address(client)
-	if (!address) return err(new Error("Client has no address"))
+	if (!address) return err("Client has no address")
+
 	const hex = address.startsWith("0x") ? address : `0x${address}`
 	return ok(lua_string(`address:${hex}`))
 }
@@ -206,13 +229,13 @@ function client_window(client: client_reference): result<string> {
 async function dispatch_to_client(
 	client: client_reference,
 	dispatcher: (window: string) => string,
-	context: string,
+	tag: string,
 ): Promise<result<void>> {
 	const window = client_window(client)
 	const result = window.ok
 		? await hyprland_command(`dispatch ${dispatcher(window.value)}`)
 		: window
-	log_error(result, context)
+	log_error(result, tag)
 	return result
 }
 
@@ -253,9 +276,9 @@ export async function focus_client_and_toggle_fullscreen(
 	)
 }
 
-export function move_client_to_workspace_silent(
-	workspace_id: number,
+export function move_client_to_workspace(
 	client: client_reference,
+	workspace_id: number,
 ): Promise<result<void>> {
 	return dispatch_to_client(
 		client,
@@ -265,34 +288,23 @@ export function move_client_to_workspace_silent(
 	)
 }
 
-export function dispatch_client_button_action(
-	button: number,
-	actions: {
-		primary: () => void
-		secondary: () => void
-		middle: () => void
-	},
-) {
-	if (button === BUTTON_PRIMARY) actions.primary()
-	if (button === BUTTON_SECONDARY) actions.secondary()
-	if (button === BUTTON_MIDDLE) actions.middle()
-}
-
 export function create_window_client_list(
 	exclusive_workspace: Accessor<boolean>,
 ) {
 	install_placement_tracker()
-	const clients = createBinding(hyprland, "clients")
 	const focused_workspace_id = createBinding(hyprland, "focusedWorkspace").as(
 		(workspace) => workspace?.id ?? null,
 	)
+	return createMemo(
+		() => {
+			client_placement_version()
+			const sorted = sort_by_workspace(eligible_clients())
+			if (!exclusive_workspace()) return sorted
 
-	return createComputed(() => {
-		client_placement_version()
-		return filter_window_clients_for_workspace(
-			sort_by_workspace(filter_valid_window_clients(clients() ?? [])),
-			focused_workspace_id(),
-			exclusive_workspace(),
-		)
-	})
+			const id = focused_workspace_id()
+			if (id === null) return sorted
+			return sorted.filter((client) => get_client_workspace_id(client) === id)
+		},
+		{ equals: same_clients },
+	)
 }

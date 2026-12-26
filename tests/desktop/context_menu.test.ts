@@ -1,35 +1,52 @@
 import assert from "node:assert/strict"
-import test from "node:test"
+import test, { type TestContext } from "node:test"
+
 import { load_module } from "../load_module.ts"
-import * as result_module from "../../lib/result.ts"
 import {
-	accessor,
+	create_jsx,
+	emitter,
+	gnim,
+	mount,
 	push_idle,
-	create_state,
-	jsx_runtime,
 	nodes,
-	read,
 	tick,
 	type node,
 } from "../helpers.ts"
 
-async function context_menu_fixture() {
-	let selected: string[] = []
-	let enabled = true
+async function context_menu_fixture(t: TestContext) {
+	const [selected, set_selected] = gnim.createState([] as string[])
+	const [enabled, set_enabled] = gnim.createState(true)
+	let generation = 0
 	let open_behaviour = "ok"
 	const calls: unknown[][] = []
 	const idles: (() => void)[] = []
 	const timeouts: { ms: number; run: () => void }[] = []
-	const errors: unknown[][] = []
 	const entries = new Map<string, string | null>()
 	const files = new Map<string, { content_type: string }>()
+	const runtime = create_jsx((type, props, raw) => {
+		const widget = { type, props }
+		if (raw.class === "contents")
+			Object.assign(widget, {
+				measure: () => [0, 100],
+				compute_bounds: () => [false, null],
+			})
+		if (type !== "window") return widget
+
+		const window = emitter({ fields: widget })
+		let visible = false
+		Object.defineProperty(window, "visible", {
+			get: () => visible,
+			set(value: boolean) {
+				if (visible === value) return
+				visible = value
+				window.emit("notify::visible")
+			},
+		})
+		return Object.assign(window, { get_visible: () => visible })
+	})
+
 	const imports = {
-		ags: {
-			Accessor: class {},
-			createState: create_state,
-			createComputed: accessor,
-			onCleanup: () => {},
-		},
+		ags: { ...gnim },
 		"ags/gtk4": {
 			Astal: {
 				WindowAnchor: { TOP: 1, LEFT: 4 },
@@ -47,7 +64,7 @@ async function context_menu_fixture() {
 				GestureClick: "click",
 			},
 		},
-		"ags/gtk4/jsx-runtime": jsx_runtime,
+		"ags/gtk4/jsx-runtime": runtime,
 		"$lib/time": {
 			idle: push_idle(idles),
 			timeout: (ms, run) => timeouts.push({ ms, run }),
@@ -57,6 +74,7 @@ async function context_menu_fixture() {
 				Point: class {
 					declare x: number
 					declare y: number
+
 					constructor({ x, y }) {
 						this.x = x
 						this.y = y
@@ -64,7 +82,7 @@ async function context_menu_fixture() {
 				},
 			},
 		},
-		"$lib/result": result_module,
+
 		"$lib/windowing": {
 			schedule_monitor_window_release: (window) =>
 				calls.push(["release", window]),
@@ -72,11 +90,12 @@ async function context_menu_fixture() {
 		"$shell/options": {
 			default: {
 				desktop: {
-					enabled: Object.assign(() => enabled, { peek: () => enabled }),
+					enabled,
 				},
 			},
 		},
-		"../desktop": {
+		"../desktop_model": {
+			default_monitor: "monitor:default",
 			copy_desktop_files: (paths) => calls.push(["copy", paths]),
 			cut_desktop_files: (paths) => calls.push(["cut", paths]),
 			open_desktop_files: (paths) => {
@@ -89,14 +108,25 @@ async function context_menu_fixture() {
 			paste_desktop_files: (id) => calls.push(["paste", id]),
 			remove_desktop_files: (paths, options) =>
 				calls.push(["remove", paths, options]),
-			create_desktop_entry: (id, options) => {
+			create_desktop_entry: async (id, options) => {
 				calls.push(["create", id, options])
 				return entries.get(options.kind) ?? null
 			},
 			desktop_file_by_path: (path) => files.get(path) ?? null,
 			desktop_interaction: {
-				selected: accessor(() => selected),
-				rename: { begin: (path) => calls.push(["rename", path]) },
+				selected,
+				get generation() {
+					return generation
+				},
+				invalidate_pending_rename() {
+					generation++
+				},
+				rename: {
+					begin(path) {
+						generation++
+						calls.push(["rename", path])
+					},
+				},
 			},
 		},
 		"../file_operations": { directory_type: "inode/directory" },
@@ -109,17 +139,24 @@ async function context_menu_fixture() {
 			DesktopOpenWith: { open: (path) => calls.push(["open_with", path]) },
 		},
 	}
+
 	const module = await load_module(
 		"widget/Desktop/components/ContextMenu.tsx",
 		imports,
 	)
-	const monitor = { name: "eDP-1" }
-	const window_tree: node = module.DesktopContextMenu({ gdkmonitor: monitor })
+	const monitor = {
+		name: "eDP-1",
+		get_geometry: () => ({ x: 0, y: 0, width: 1920, height: 1080 }),
+	}
+	const mount_menu = (gdkmonitor: typeof monitor) =>
+		mount(() => module.DesktopContextMenu({ gdkmonitor }))
+	const { tree: window_tree, dispose } = mount_menu(monitor)
+	t.after(dispose)
 	const buttons = nodes(window_tree, "button")
 	const button = (label: string) => {
 		const found = buttons.find((item) => {
 			const [text] = nodes(item, "label")
-			return read(text.props.label) === label
+			return (text.label ?? text.props.label) === label
 		})
 		assert.ok(found, `no ${label} button`)
 		return found
@@ -127,23 +164,24 @@ async function context_menu_fixture() {
 	const controller = (type: string) => nodes(window_tree, type)[0]
 	return {
 		menu: module.desktop_context_menu,
+		mount_menu,
 		window_tree,
+		dispose,
 		monitor,
 		calls,
 		idles,
 		timeouts,
-		errors,
 		entries,
 		files,
 		buttons,
 		button,
 		controller,
-		select: (paths: string[]) => {
-			selected = paths
+		select(paths: string[]) {
+			generation++
+			set_selected(paths)
 		},
-		set_enabled: (value: boolean) => {
-			enabled = value
-		},
+		rename: imports["../desktop_model"].desktop_interaction.rename.begin,
+		set_enabled,
 		set_open_behaviour: (value: string) => {
 			open_behaviour = value
 		},
@@ -152,51 +190,53 @@ async function context_menu_fixture() {
 
 function labels_of(button: node) {
 	return nodes(button, "label").map((item) => [
-		read(item.props.label),
-		read(item.props.visible),
+		item.label ?? item.props.label,
+		item.visible ?? item.props.visible ?? true,
 	])
 }
 
-test("show is ignored while the desktop is disabled and hide clears every field", async () => {
-	const fixture = await context_menu_fixture()
+test("disabled show preserves state and hide clears the target and shift", async (t) => {
+	const fixture = await context_menu_fixture(t)
 	const { menu, monitor } = fixture
 	fixture.set_enabled(false)
 	menu.show({ monitor, monitor_id: "m1", x: 3, y: 4 })
-	assert.equal(menu.visible.peek(), false)
+	assert.equal(menu.target.peek(), null)
+	assert.deepEqual(menu.position.peek(), { x: 0, y: 0 })
+	assert.equal(menu.shift_held.peek(), false)
+
 	fixture.set_enabled(true)
 	menu.show({ monitor, monitor_id: "m1", x: 3, y: 4, shift: true })
 	assert.deepEqual(
 		[
-			menu.visible.peek(),
-			menu.monitor.peek(),
-			menu.monitor_id.peek(),
+			menu.target.peek()?.monitor,
+			menu.target.peek()?.monitor_id,
 			menu.position.peek(),
 			menu.shift_held.peek(),
 		],
-		[true, monitor, "m1", { x: 3, y: 4 }, true],
+		[monitor, "m1", { x: 3, y: 4 }, true],
 	)
-	assert.equal(read(fixture.window_tree.props.visible), true)
-	assert.equal(read(fixture.window_tree.props.marginLeft), 3)
-	assert.equal(read(fixture.window_tree.props.marginTop), 4)
+	assert.equal(fixture.window_tree.visible, true)
+	assert.equal(fixture.window_tree.marginLeft, 3)
+	assert.equal(fixture.window_tree.marginTop, 4)
+
 	menu.hide()
-	assert.deepEqual(
-		[
-			menu.visible.peek(),
-			menu.monitor.peek(),
-			menu.monitor_id.peek(),
-			menu.shift_held.peek(),
-		],
-		[false, null, null, false],
-	)
+	assert.equal(menu.target.peek(), null)
+	assert.equal(menu.shift_held.peek(), false)
+	assert.equal(fixture.window_tree.visible, false)
+	menu.show({ monitor, monitor_id: "m2", x: 8, y: 9 })
+	assert.deepEqual(menu.position.peek(), { x: 8, y: 9 })
+	assert.equal(fixture.window_tree.marginLeft, 8)
+	assert.equal(fixture.window_tree.marginTop, 9)
 })
 
-test("menu entries follow the selection and run their actions", async () => {
-	const fixture = await context_menu_fixture()
+test("menu entries follow the selection and run eligible actions on the active monitor", async (t) => {
+	const fixture = await context_menu_fixture(t)
 	const { button, calls, files, menu, monitor } = fixture
 	const visible = () =>
 		fixture.buttons
-			.filter((item) => read(item.props.visible))
+			.filter((item) => item.visible ?? item.props.visible)
 			.map((item) => labels_of(item)[0][0])
+
 	fixture.select([])
 	assert.deepEqual(visible(), [
 		"Paste",
@@ -204,8 +244,9 @@ test("menu entries follow the selection and run their actions", async () => {
 		"New Folder",
 		"New Text File",
 	])
-	fixture.select(["/d/folder"])
+
 	files.set("/d/folder", { content_type: "inode/directory" })
+	fixture.select(["/d/folder"])
 	assert.deepEqual(visible(), [
 		"Open",
 		"Rename",
@@ -214,13 +255,14 @@ test("menu entries follow the selection and run their actions", async () => {
 		"Paste",
 		"Move to Trash",
 	])
-	fixture.select(["/d/a.txt"])
+
 	files.set("/d/a.txt", { content_type: "text/plain" })
+	fixture.select(["/d/a.txt"])
 	assert.ok(visible().includes("Open With…"))
+
 	fixture.select(["/d/a", "/d/b"])
 	assert.deepEqual(visible(), ["Cut", "Copy", "Paste", "Move to Trash"])
 
-	menu.show({ monitor, monitor_id: "m7", x: 0, y: 0 })
 	fixture.select(["/d/a.txt"])
 	for (const label of [
 		"Open",
@@ -230,145 +272,258 @@ test("menu entries follow the selection and run their actions", async () => {
 		"Copy",
 		"Paste",
 		"Move to Trash",
-		"New Launcher",
-	])
-		button(label).props.onClicked()
+	]) {
+		menu.show({ monitor, monitor_id: "m7", x: 0, y: 0 })
+		const action = button(label)
+		assert.ok(action.visible ?? action.props.visible)
+		action.props.onClicked()
+	}
+	fixture.select([])
+	menu.show({ monitor, monitor_id: "m7", x: 0, y: 0 })
+	const launcher = button("New Launcher")
+	assert.ok(launcher.visible ?? launcher.props.visible)
+	launcher.props.onClicked()
 	assert.deepEqual(calls, [
 		["open", ["/d/a.txt"]],
 		["open_with", "/d/a.txt"],
 		["rename", "/d/a.txt"],
 		["cut", ["/d/a.txt"]],
 		["copy", ["/d/a.txt"]],
-		["paste", "monitor:default"],
+		["paste", "m7"],
 		["remove", ["/d/a.txt"], { permanently: false }],
-		["launcher", "monitor:default"],
+		["launcher", "m7"],
 	])
 })
 
-test("an empty selection makes open-with and rename do nothing and paste uses the monitor id", async () => {
-	const fixture = await context_menu_fixture()
+test("an empty selection makes open-with and rename do nothing and paste uses the monitor id", async (t) => {
+	const fixture = await context_menu_fixture(t)
 	const { button, calls, menu, monitor } = fixture
 	fixture.select([])
 	button("Open With…").props.onClicked()
 	button("Rename").props.onClicked()
 	assert.deepEqual(calls, [])
+
 	menu.show({ monitor, monitor_id: "m7", x: 0, y: 0 })
 	button("Paste").props.onClicked()
 	assert.deepEqual(calls, [["paste", "m7"]])
-	assert.equal(menu.visible.peek(), false)
+	assert.equal(menu.target.peek(), null)
 })
 
-test("shift switches removal to permanent with its own label and shortcut", async () => {
-	const fixture = await context_menu_fixture()
+test("shift switches removal to permanent with its own label and shortcut", async (t) => {
+	const fixture = await context_menu_fixture(t)
 	const { calls, menu, monitor } = fixture
 	fixture.select(["/d/a"])
 	menu.show({ monitor, monitor_id: "m1", x: 0, y: 0, shift: true })
 	const remove = fixture.button("Delete Immediately")
 	assert.deepEqual(labels_of(remove), [
-		["Delete Immediately", undefined],
+		["Delete Immediately", true],
 		["⇧⌫", true],
 	])
+
 	remove.props.onClicked()
 	assert.deepEqual(calls, [["remove", ["/d/a"], { permanently: true }]])
 	assert.deepEqual(labels_of(fixture.button("Paste")), [
-		["Paste", undefined],
+		["Paste", true],
 		["Ctrl+V", true],
 	])
 	assert.deepEqual(labels_of(fixture.button("New Folder"))[1], ["", false])
 })
 
-test("new folder and text file rename the created entry once the menu has hidden", async () => {
-	const fixture = await context_menu_fixture()
+test("new folder and text file rename the created entry once the menu has hidden", async (t) => {
+	const fixture = await context_menu_fixture(t)
 	const { button, calls, entries, idles, menu, monitor } = fixture
 	fixture.select([])
 	button("New Folder").props.onClicked()
 	button("New Text File").props.onClicked()
+	await tick()
 	assert.deepEqual(calls, [
 		["create", "monitor:default", { kind: "folder" }],
 		["create", "monitor:default", { kind: "file" }],
 	])
 	assert.equal(idles.length, 0)
-	calls.length = 0
 
+	calls.length = 0
 	entries.set("folder", "/d/New Folder")
 	entries.set("file", "/d/New Text File.txt")
 	menu.show({ monitor, monitor_id: "m2", x: 0, y: 0 })
 	button("New Folder").props.onClicked()
+	assert.equal(fixture.window_tree.get_visible(), false)
+	assert.equal(idles.length, 0)
+	await tick()
+	assert.equal(idles.length, 1)
+	idles.shift()!()
 	menu.show({ monitor, monitor_id: "m2", x: 0, y: 0 })
 	button("New Text File").props.onClicked()
-	assert.equal(idles.length, 2)
-	for (const run of idles) run()
+	assert.equal(fixture.window_tree.get_visible(), false)
+	assert.equal(idles.length, 0)
+
+	await tick()
+	assert.equal(idles.length, 1)
+
+	idles.shift()!()
 	assert.deepEqual(calls, [
 		["create", "m2", { kind: "folder" }],
-		["create", "m2", { kind: "file" }],
 		["rename", "/d/New Folder"],
+		["create", "m2", { kind: "file" }],
 		["rename", "/d/New Text File.txt"],
 	])
 })
 
-test("hide_then waits for a visible menu window to unmap before running", async () => {
-	const fixture = await context_menu_fixture()
-	const { menu, monitor, idles } = fixture
-	const order: string[] = []
-	menu.hide_then(() => order.push("no window"))
+test("creation without a visible menu still queues exactly one rename after hiding", async (t) => {
+	const fixture = await context_menu_fixture(t)
+	const { menu, monitor, idles, button, calls, entries } = fixture
+	entries.set("folder", "/d/New Folder")
+	button("New Folder").props.onClicked()
+	await tick()
 	assert.equal(idles.length, 1)
-
-	let visible = true
-	let handler_run: ((self) => void) | null = null
-	const disconnected: number[] = []
-	const window = {
-		get_visible: () => visible,
-		connect: (signal, run) => {
-			assert.equal(signal, "notify::visible")
-			handler_run = run
-			return 41
-		},
-		disconnect: (id) => disconnected.push(id),
-	}
-	fixture.window_tree.props.$(window)
-	menu.show({ monitor, monitor_id: "m1", x: 0, y: 0 })
-	menu.hide_then(() => order.push("after unmap"))
-	assert.equal(menu.visible.peek(), false)
-	assert.equal(idles.length, 1)
-	handler_run!(window)
-	assert.deepEqual(disconnected, [])
-	visible = false
-	handler_run!(window)
-	assert.deepEqual(disconnected, [41])
-	for (const run of idles) run()
-	assert.deepEqual(order, ["no window", "after unmap"])
+	idles.shift()!()
+	assert.deepEqual(calls, [
+		["create", "monitor:default", { kind: "folder" }],
+		["rename", "/d/New Folder"],
+	])
 
 	menu.show({ monitor, monitor_id: "m1", x: 0, y: 0 })
-	menu.hide_then(() => order.push("hidden window"))
-	assert.equal(idles.length, 3)
+	assert.equal(fixture.window_tree.get_visible(), true)
+	fixture.window_tree.visible = false
+	button("New Folder").props.onClicked()
+	assert.equal(menu.target.peek(), null)
+	assert.equal(fixture.window_tree.get_visible(), false)
+	await tick()
+	assert.equal(idles.length, 1)
+	assert.equal(calls.length, 3)
+	idles.shift()!()
+	assert.deepEqual(calls.slice(2), [
+		["create", "m1", { kind: "folder" }],
+		["rename", "/d/New Folder"],
+	])
 })
 
-test("leaving hides after 100ms only when the pointer is outside both surfaces", async () => {
-	const fixture = await context_menu_fixture()
+test("a late creation cannot dismiss a newer menu or replace its rename", async (t) => {
+	const { menu, monitor, idles, button, calls, entries } =
+		await context_menu_fixture(t)
+	entries.set("folder", "/d/New Folder")
+	entries.set("file", "/d/New Text File.txt")
+	const show = () => menu.show({ monitor, monitor_id: "m1", x: 0, y: 0 })
+	show()
+	button("New Folder").props.onClicked()
+	assert.equal(menu.target.peek(), null)
+	show()
+	const newer = menu.target.peek()
+	await tick()
+	assert.strictEqual(menu.target.peek(), newer)
+	assert.equal(idles.length, 0)
+
+	button("New Text File").props.onClicked()
+	await tick()
+	assert.equal(idles.length, 1)
+	idles.shift()!()
+	assert.deepEqual(calls, [
+		["create", "m1", { kind: "folder" }],
+		["create", "m1", { kind: "file" }],
+		["rename", "/d/New Text File.txt"],
+	])
+})
+
+test("a queued rename yields to a new menu, selection, editor or monitor disposal", async (t) => {
+	const {
+		menu,
+		monitor,
+		idles,
+		button,
+		calls,
+		entries,
+		select,
+		rename,
+		dispose,
+	} = await context_menu_fixture(t)
+	entries.set("file", "/d/New Text File.txt")
+	const show = () => menu.show({ monitor, monitor_id: "m1", x: 0, y: 0 })
+	for (const interrupt of [
+		show,
+		() => select(["/d/a"]),
+		() => rename("/d/b"),
+		dispose,
+	]) {
+		select([])
+		show()
+		button("New Text File").props.onClicked()
+		await tick()
+		assert.equal(idles.length, 1)
+		interrupt()
+		const before = calls.slice()
+		idles.shift()!()
+		assert.deepEqual(calls, before)
+	}
+})
+
+test("disposing an unrelated monitor during creation preserves inline naming", async (t) => {
+	const { menu, monitor, mount_menu, button, entries, idles, calls } =
+		await context_menu_fixture(t)
+	const other = mount_menu({ ...monitor, name: "HDMI-1" })
+	entries.set("folder", "/d/New Folder")
+	menu.show({ monitor, monitor_id: "m1", x: 0, y: 0 })
+	button("New Folder").props.onClicked()
+	other.dispose()
+	await tick()
+	assert.equal(idles.length, 1)
+	idles.shift()!()
+	assert.deepEqual(calls, [
+		["create", "m1", { kind: "folder" }],
+		["release", other.tree],
+		["rename", "/d/New Folder"],
+	])
+})
+
+test("a replacement menu on the same monitor cannot inherit a pending rename", async (t) => {
+	const { menu, monitor, mount_menu, button, entries, idles, calls } =
+		await context_menu_fixture(t)
+	entries.set("file", "/d/New Text File.txt")
+	menu.show({ monitor, monitor_id: "m1", x: 0, y: 0 })
+	button("New Text File").props.onClicked()
+	const replacement = mount_menu(monitor)
+	t.after(replacement.dispose)
+	await tick()
+	for (const run of idles) run()
+	assert.deepEqual(calls, [["create", "m1", { kind: "file" }]])
+})
+
+test("disposing the menu releases its window and clears the active target", async (t) => {
+	const fixture = await context_menu_fixture(t)
+	fixture.menu.show({ monitor: fixture.monitor, monitor_id: "m1", x: 0, y: 0 })
+	assert.equal(fixture.window_tree.visible, true)
+
+	fixture.dispose()
+	assert.equal(fixture.menu.target.peek(), null)
+	assert.deepEqual(fixture.calls, [["release", fixture.window_tree]])
+})
+
+test("leaving hides after 100 ms only when the pointer is outside both surfaces", async (t) => {
+	const fixture = await context_menu_fixture(t)
 	const { menu, monitor, timeouts } = fixture
+	const motion = fixture.controller("motion").props
 	menu.show({ monitor, monitor_id: "m1", x: 0, y: 0 })
 	menu.enter_desktop()
-	menu.leave_menu()
+	motion.onLeave()
 	assert.deepEqual(
 		timeouts.map((entry) => entry.ms),
 		[100],
 	)
+
 	timeouts[0].run()
-	assert.equal(menu.visible.peek(), true)
+	assert.equal(menu.target.peek()?.monitor, monitor)
+
 	menu.leave_desktop()
-	menu.enter_menu()
+	motion.onEnter()
 	timeouts[1].run()
-	assert.equal(menu.visible.peek(), true)
-	menu.leave_menu()
+	assert.equal(menu.target.peek()?.monitor, monitor)
+
+	motion.onLeave()
 	timeouts[2].run()
-	assert.equal(menu.visible.peek(), false)
-	const motion = fixture.controller("motion")
-	assert.equal(motion.props.onEnter, menu.enter_menu)
-	assert.equal(motion.props.onLeave, menu.leave_menu)
+	assert.equal(menu.target.peek(), null)
 })
 
-test("shift keys track the shift state and escape hides the menu", async () => {
-	const fixture = await context_menu_fixture()
+test("shift keys track the shift state and escape hides the menu", async (t) => {
+	const fixture = await context_menu_fixture(t)
 	const { menu, monitor } = fixture
 	const keys = fixture.controller("keys").props
 	menu.show({ monitor, monitor_id: "m1", x: 0, y: 0 })
@@ -382,13 +537,36 @@ test("shift keys track the shift state and escape hides the menu", async () => {
 	assert.equal(menu.shift_held.peek(), false)
 	assert.equal(keys.onKeyPressed(null, 65), false)
 	assert.equal(keys.onKeyReleased(null, 65), false)
-	assert.equal(menu.visible.peek(), true)
+	assert.equal(menu.target.peek()?.monitor, monitor)
 	assert.equal(keys.onKeyPressed(null, 27), true)
-	assert.equal(menu.visible.peek(), false)
+	assert.equal(menu.target.peek(), null)
 })
 
-test("clicks outside the menu content hide it", async () => {
-	const fixture = await context_menu_fixture()
+test("menu margins keep measured contents inside the active output", async (t) => {
+	const fixture = await context_menu_fixture(t)
+	Object.assign(fixture.monitor, {
+		get_geometry: () => ({ x: 900, y: 200, width: 800, height: 600 }),
+	})
+	const content = nodes(fixture.window_tree).find(
+		(item) => item.props.class === "contents",
+	)
+	content.measure = (_orientation, width) => [0, width === -1 ? 200 : 150]
+	fixture.menu.show({
+		monitor: fixture.monitor,
+		monitor_id: "m1",
+		x: 790,
+		y: 590,
+	})
+	assert.equal(fixture.window_tree.marginLeft, 600)
+	assert.equal(fixture.window_tree.marginTop, 450)
+
+	fixture.set_enabled(false)
+	fixture.window_tree.props.onHide()
+	assert.equal(fixture.menu.target.peek(), null)
+})
+
+test("clicks outside the menu content hide it", async (t) => {
+	const fixture = await context_menu_fixture(t)
 	const { menu, monitor } = fixture
 	const click = fixture.controller("click").props
 	const content_tree = nodes(fixture.window_tree).find(
@@ -400,54 +578,69 @@ test("clicks outside the menu content hide it", async () => {
 
 	show()
 	click.onPressed(controller, 1, 5, 5)
-	assert.equal(menu.visible.peek(), false)
+	assert.equal(menu.target.peek(), null)
 
 	let computed = true
-	content_tree.props.$({
-		compute_bounds: (target) => {
-			assert.equal(target, widget)
-			return [
-				computed,
-				{ contains_point: (point) => point.x < 10 && point.y < 10 },
-			]
-		},
-	})
+	content_tree.compute_bounds = (target) => {
+		assert.equal(target, widget)
+		return [
+			computed,
+			{ contains_point: (point) => point.x < 10 && point.y < 10 },
+		]
+	}
 	show()
 	click.onPressed(controller, 1, 5, 5)
-	assert.equal(menu.visible.peek(), true)
+	assert.equal(menu.target.peek()?.monitor, monitor)
+
 	click.onPressed(controller, 1, 50, 5)
-	assert.equal(menu.visible.peek(), false)
+	assert.equal(menu.target.peek(), null)
+
 	show()
 	computed = false
 	click.onPressed(controller, 1, 5, 5)
-	assert.equal(menu.visible.peek(), false)
+	assert.equal(menu.target.peek(), null)
+
 	show()
 	click.onPressed({ get_widget: () => null }, 1, 5, 5)
-	assert.equal(menu.visible.peek(), false)
+	assert.equal(menu.target.peek(), null)
 })
 
 test("failing actions are logged with the menu tag after the menu hides", async (t) => {
-	const fixture = await context_menu_fixture()
+	const fixture = await context_menu_fixture(t)
 	const { menu, monitor } = fixture
 	const logged: unknown[][] = []
 	t.mock.method(console, "error", (tag, error) => {
 		if (String(tag).startsWith("desktop."))
-			logged.push([tag, String(error), menu.visible.peek()])
+			logged.push([tag, String(error), menu.target.peek() !== null])
 	})
+
 	fixture.select(["/d/a"])
 	const open = fixture.button("Open")
 	for (const behaviour of ["throw", "reject", "resolve", "ok"]) {
 		fixture.set_open_behaviour(behaviour)
 		menu.show({ monitor, monitor_id: "m1", x: 0, y: 0 })
 		open.props.onClicked()
-		assert.equal(menu.visible.peek(), false)
+		assert.equal(menu.target.peek(), null)
 	}
 	assert.deepEqual(logged, [
 		["desktop.menu: Action failed", "Error: boom", false],
 	])
+
 	await tick()
 	assert.deepEqual(logged, [
 		["desktop.menu: Action failed", "Error: boom", false],
 		["desktop.menu: Action failed", "Error: later", false],
 	])
+})
+
+test("a menu that opens under the pointer survives the desktop losing it", async (t) => {
+	const { menu, monitor, timeouts } = await context_menu_fixture(t)
+	menu.show({ monitor, monitor_id: "m1", x: 0, y: 0 })
+	menu.leave_desktop()
+	timeouts[0].run()
+	assert.equal(menu.target.peek()?.monitor, monitor)
+
+	menu.leave_menu()
+	timeouts[1].run()
+	assert.equal(menu.target.peek(), null)
 })

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { createContext } from "node:vm"
+
 import { load_module } from "../load_module.ts"
 import * as result from "../../lib/result.ts"
 import {
@@ -8,7 +9,49 @@ import {
 	with_hyprland_command,
 	immediate_debounce,
 	capture_log,
+	gnim,
 } from "../helpers.ts"
+
+import { start_main } from "./main_fixture.ts"
+
+async function load_decoder(imports, files) {
+	const { read_image_info, decode_scaled } = await load_module(
+		"lib/wallpaper.ts",
+		{
+			...imports,
+			ags: { createState: gnim.createState },
+			"$lib/env": { default: { paths: { home: "", cache: "" } } },
+			"$lib/app": { default: { connect() {} } },
+			"$lib/time": { debounce: immediate_debounce, interval: () => null },
+			"$lib/files": {
+				...files,
+				ensure_directory() {},
+				file_size: () => assert.fail("unexpected second stat"),
+				query_file_signature: () => result.ok(null),
+				watch_file: () => result.ok({ cancel() {} }),
+			},
+			"gi://GLib": {
+				default: {
+					path_get_dirname: () => "/",
+					file_test: () => false,
+					FileTest: {},
+				},
+			},
+			"gi://Gio": {
+				default: {
+					FileMonitorFlags: {},
+					File: {
+						new_for_path: (path) => ({
+							...imports["gi://Gio"].default.File.new_for_path(path),
+							monitor_directory: () => ({ connect() {} }),
+						}),
+					},
+				},
+			},
+		},
+	)
+	return { read_image_info, decode_scaled }
+}
 
 type option = {
 	id: string
@@ -17,24 +60,29 @@ type option = {
 	subscribe(callback: () => void): () => void
 }
 
-function options_tree(sets: string[]) {
-	const subscribers = new Map<string, (() => void)[]>()
+function options_tree(
+	sets: string[],
+	subscription_order: string[],
+	events: string[],
+) {
 	function option(id: string, initial: unknown): option {
-		let value = initial
+		const [value, set_value] = gnim.createState(initial)
 		return {
 			id,
-			peek: () => value,
+			peek: () => value.peek(),
 			set(next) {
-				value = next
+				if (Object.is(value.peek(), next)) return
+				events.push(`set:${id}`)
 				sets.push(`${id}=${next}`)
-				for (const callback of subscribers.get(id) ?? []) callback()
+				set_value(next)
 			},
 			subscribe(callback) {
-				subscribers.set(id, [...(subscribers.get(id) ?? []), callback])
-				return () => {}
+				subscription_order.push(id)
+				return value.subscribe(callback)
 			},
 		}
 	}
+
 	function colors(scheme: string, primary: string) {
 		return {
 			bg: option(`theme.${scheme}.bg`, "#000000"),
@@ -49,8 +97,6 @@ function options_tree(sets: string[]) {
 		}
 	}
 	return {
-		on_change: (id: string, callback: () => void) =>
-			subscribers.set(id, [...(subscribers.get(id) ?? []), callback]),
 		autotheme: option("autotheme", false),
 		tmux: { accent: option("tmux.accent", true) },
 		hyprland: {
@@ -70,7 +116,7 @@ function options_tree(sets: string[]) {
 	}
 }
 
-async function fixture({
+async function appearance_fixture({
 	tmux = true,
 	themes = [] as string[],
 	icon_theme = "",
@@ -81,28 +127,32 @@ async function fixture({
 } = {}) {
 	const pending_decodes: (() => void)[] = []
 	let closes = 0
-	let revision = 1
-	const revision_listeners: (() => void)[] = []
+	const [revision, set_revision] = gnim.createState(1)
 	const commands: string[][] = []
 	const settings: string[] = []
 	const messages: string[] = []
 	const sets: string[] = []
-	const css: string[] = []
-	const options = options_tree(sets)
+	const events: string[] = []
+	const subscription_order: string[] = []
+
+	const options = options_tree(sets, subscription_order, events)
 	options.autotheme.set(autotheme)
 	sets.length = 0
+	events.length = 0
 	let current_icon_theme = icon_theme
 	const settings_handlers = new Map<string, () => void>()
 	const shell_app = { iconTheme: "" }
 	let color_scheme = "prefer-light"
+
 	const imports = {
-		"ags/process": {
-			execAsync: async (args: string[]) => {
+		"$lib/subprocess": {
+			has_program: (name: string) => name === "tmux" && tmux,
+			run_command: async (args: string[]) => {
 				commands.push(args)
 				if (failing.includes(args[1]) || failing.includes(args[3]))
-					throw new Error(`${args[1]} failed`)
-				if (args[1] === "list-sessions") return sessions
-				return ""
+					return result.err(`${args[1]} failed`)
+				if (args[1] === "list-sessions") return result.ok(sessions)
+				return result.ok("")
 			},
 		},
 		"$lib/app": { default: shell_app },
@@ -110,7 +160,7 @@ async function fixture({
 			default: {
 				File: {
 					new_for_path: () => ({
-						read: () => ({
+						read_async: async () => ({
 							close: () => {
 								closes++
 								return true
@@ -122,9 +172,11 @@ async function fixture({
 					connect(signal: string, handler: () => void) {
 						settings_handlers.set(signal, handler)
 					}
+
 					get_string(key: string) {
 						return key === "icon-theme" ? current_icon_theme : color_scheme
 					}
+
 					set_string(key: string, value: string) {
 						settings.push(`${key}=${value}`)
 						if (key === "icon-theme") current_icon_theme = value
@@ -136,8 +188,10 @@ async function fixture({
 		"gi://GdkPixbuf": {
 			default: {
 				Pixbuf: {
-					get_file_info: () => [{}, 10, 10],
+					get_file_info_async: (_path, _cancel, done) => done(null, {}),
+					get_file_info_finish: () => [{}, 10, 10],
 					new_from_stream_at_scale_async: (...args) => {
+						assert.deepEqual(args.slice(1, 4), [96, 96, true])
 						const finish = () => args.at(-1)(null, "decoded")
 						if (defer_decode) pending_decodes.push(finish)
 						else finish()
@@ -168,25 +222,20 @@ async function fixture({
 				FileTest: { EXISTS: 1 },
 			},
 		},
-		style: {
-			init_css: () => css.push("init"),
-			begin_css_batch: () => css.push("begin"),
-			end_css_batch: () => css.push("end"),
-		},
 		"$lib/colors": {
 			build_wallpaper_palette: () => ({
 				dark: palette("d"),
 				light: palette("l"),
 			}),
 		},
-		"$lib/env": { default: { init: () => result.ok(undefined) } },
 		"$lib/time": {
 			debounce: immediate_debounce,
 		},
-		"$lib/textures": { get_file_size: () => 1 },
 		"$lib/files": {
+			file_size: () => result.ok(1),
+			is_not_found_error: () => false,
 			max_image_bytes: 2,
-			valid_image_dimensions: () => true,
+			valid_image: () => true,
 		},
 		"$lib/hyprland": with_hyprland_command({
 			hyprland: {
@@ -199,42 +248,52 @@ async function fixture({
 		}),
 		"$lib/wallpaper": {
 			wallpaper_path: "/wall",
-			wallpaper_revision: {
-				peek: () => revision,
-				subscribe: (callback: () => void) => revision_listeners.push(callback),
-			},
-		},
-		"$service/bluetooth_agent": {
-			start_bluetooth_agent: () => ({ ok: true, value: undefined }),
+			wallpaper_revision: revision,
 		},
 		"$shell/options": { default: options },
-		"$lib/options": {
-			subscribe_options: (_tree, ids: string[], callback: () => void) => {
-				for (const id of ids) options.on_change(id, callback)
+		"$lib/option_schema": {
+			subscribe_options: (nodes: unknown[], callback: () => void) => {
+				function subscribe(node: unknown) {
+					if (!node || typeof node !== "object") return
+					if ("subscribe" in node && typeof node.subscribe === "function") {
+						node.subscribe(callback)
+						return
+					}
+					for (const child of Object.values(node)) subscribe(child)
+				}
+				for (const node of nodes) subscribe(node)
 				return () => {}
 			},
 		},
 	}
-	const module = await load_module("shell/startup.ts", imports)
+
+	const module = await load_module("shell/appearance.ts", {
+		...imports,
+		"$lib/wallpaper": {
+			...imports["$lib/wallpaper"],
+			...(await load_decoder(imports, imports["$lib/files"])),
+		},
+	})
+
 	const set_system_icon_theme = (name: string) => {
 		current_icon_theme = name
 		settings_handlers.get("changed::icon-theme")?.()
 	}
 	return {
-		module,
+		start: module.default,
 		options,
 		commands,
 		settings,
 		messages,
 		sets,
-		css,
+		events,
+		subscription_order,
 		set_system_icon_theme,
 		shell_app,
 		pending_decodes,
 		closes: () => closes,
 		bump_revision() {
-			revision++
-			for (const callback of revision_listeners) callback()
+			set_revision((current) => current + 1)
 		},
 	}
 }
@@ -252,8 +311,29 @@ function palette(prefix: string) {
 }
 
 test("tmux accent sync sets the global accent pair, then every session's pair in order", async () => {
-	const state = await fixture()
-	assert.equal(state.module.default().ok, true)
+	const state = await appearance_fixture()
+	state.start()
+	assert.deepEqual(state.subscription_order, [
+		"theme.scheme",
+		"tmux.accent",
+		"theme.dark.primary.bg",
+		"theme.dark.primary.fg",
+		"theme.light.primary.bg",
+		"theme.light.primary.fg",
+		"theme.scheme",
+		"autotheme",
+		"hyprland.gaps",
+		"hyprland.inactiveBorder",
+		"theme.spacing",
+		"theme.roundness",
+		"theme.border.width",
+		"theme.blur",
+		"theme.shadows",
+		"theme.dark.primary.bg",
+		"theme.light.primary.bg",
+		"theme.scheme",
+	])
+
 	await tick()
 	assert.deepEqual(state.commands, [
 		["tmux", "set", "-g", "@main_accent", "#51a4e7"],
@@ -269,8 +349,8 @@ test("tmux accent sync sets the global accent pair, then every session's pair in
 test("tmux failures are debug notes and never stop the remaining sessions", async (t) => {
 	const debug = t.mock.method(console, "debug", () => {})
 	const error = t.mock.method(console, "error", () => {})
-	const state = await fixture({ failing: ["set", "main"] })
-	state.module.default()
+	const state = await appearance_fixture({ failing: ["set", "main"] })
+	state.start()
 	await tick()
 	assert.equal(state.commands.length, 7)
 	assert.deepEqual(
@@ -297,8 +377,8 @@ test("tmux failures are debug notes and never stop the remaining sessions", asyn
 test("missing tmux sessions end the sync after the global accent", async (t) => {
 	const debug = t.mock.method(console, "debug", () => {})
 	const error = t.mock.method(console, "error", () => {})
-	const state = await fixture({ failing: ["list-sessions"] })
-	state.module.default()
+	const state = await appearance_fixture({ failing: ["list-sessions"] })
+	state.start()
 	await tick()
 	assert.equal(state.commands.length, 3)
 	assert.equal(error.mock.calls.length, 0)
@@ -306,18 +386,20 @@ test("missing tmux sessions end the sync after the global accent", async (t) => 
 		debug.mock.calls[0].arguments[0],
 		"startup.tmux: No tmux sessions to sync",
 	)
-	const empty = await fixture({ sessions: "" })
-	empty.module.default()
+
+	const empty = await appearance_fixture({ sessions: "" })
+	empty.start()
 	await tick()
 	assert.equal(empty.commands.length, 3)
 })
 
 test("tmux sync follows the accent toggle and the active scheme", async () => {
-	const state = await fixture()
+	const state = await appearance_fixture()
 	state.options.tmux.accent.set(false)
-	state.module.default()
+	state.start()
 	await tick()
 	assert.deepEqual(state.commands, [])
+
 	state.options.tmux.accent.set(true)
 	await tick()
 	state.commands.length = 0
@@ -332,60 +414,67 @@ test("tmux sync follows the accent toggle and the active scheme", async () => {
 	])
 	assert.equal(state.commands[1][3], "@main_accent_fg")
 	assert.match(state.commands[1][4], /^#[0-9a-f]{6}$/)
-	const absent = await fixture({ tmux: false })
-	absent.module.default()
+
+	const absent = await appearance_fixture({ tmux: false })
+	absent.start()
 	await tick()
 	assert.deepEqual(absent.commands, [])
 })
 
 test("the icon theme follows the scheme through its dark and light variants", async () => {
-	const dark = await fixture({
+	const dark = await appearance_fixture({
 		icon_theme: "Papirus",
 		themes: ["Papirus", "Papirus-Dark"],
 	})
-	dark.module.default()
+	dark.start()
 	assert.deepEqual(dark.settings, [
 		"color-scheme=prefer-dark",
 		"icon-theme=Papirus-Dark",
 	])
 	assert.equal(dark.shell_app.iconTheme, "Papirus-Dark")
+
 	dark.options.theme.scheme.set("light")
 	assert.deepEqual(dark.settings.slice(2), [
 		"color-scheme=prefer-light",
 		"icon-theme=Papirus",
 	])
 	assert.equal(dark.shell_app.iconTheme, "Papirus")
-	const light_variant = await fixture({
+
+	const light_variant = await appearance_fixture({
 		icon_theme: "Adwaita_dark",
 		themes: ["Adwaita_light", "Adwaita"],
 	})
 	light_variant.options.theme.scheme.set("light")
-	light_variant.module.default()
+	light_variant.start()
 	assert.deepEqual(light_variant.settings, ["icon-theme=Adwaita_light"])
-	const current = await fixture({
+
+	const current = await appearance_fixture({
 		icon_theme: "Papirus-Dark",
 		themes: ["Papirus-Dark"],
 	})
-	current.module.default()
+	current.start()
 	assert.deepEqual(current.settings, ["color-scheme=prefer-dark"])
-	const missing = await fixture({ icon_theme: "Custom", themes: [] })
-	missing.module.default()
+
+	const missing = await appearance_fixture({ icon_theme: "Custom", themes: [] })
+	missing.start()
 	assert.deepEqual(missing.settings, ["color-scheme=prefer-dark"])
 	assert.equal(missing.shell_app.iconTheme, "Custom")
-	const unset = await fixture({ themes: ["-Dark"] })
-	unset.module.default()
+
+	const unset = await appearance_fixture({ themes: ["-Dark"] })
+	unset.start()
 	assert.deepEqual(unset.settings, ["color-scheme=prefer-dark"])
 })
 
 test("a new system icon theme is followed through its scheme variant", async () => {
-	const state = await fixture({
+	const state = await appearance_fixture({
 		icon_theme: "Adwaita",
 		themes: ["Adwaita", "MacTahoe", "MacTahoe-dark"],
 	})
-	state.module.default()
+	state.start()
 	state.settings.length = 0
 	state.set_system_icon_theme("MacTahoe")
 	assert.deepEqual(state.settings, ["icon-theme=MacTahoe-dark"])
+
 	state.set_system_icon_theme("MacTahoe-dark")
 	assert.deepEqual(state.settings, ["icon-theme=MacTahoe-dark"])
 })
@@ -393,23 +482,23 @@ test("a new system icon theme is followed through its scheme variant", async () 
 const appearance =
 	'eval hl.config({ general = { border_size = 1, gaps_out = 14, gaps_in = 7, col = { active_border = "rgba(51a4e7ff)", inactive_border = "rgba(282828ff)" } }, decoration = { rounding = 12, shadow = { enabled = true }, blur = { enabled = false } } })'
 
-test("hyprland appearance renders spacing, borders and effects as one Lua config", async () => {
-	const state = await fixture({ tmux: false })
-	state.module.default()
+test("Hyprland appearance renders spacing, borders and effects as one Lua config", async () => {
+	const state = await appearance_fixture({ tmux: false })
+	state.start()
 	await tick()
 	assert.deepEqual(state.messages, [appearance])
 })
 
-test("a hyprland appearance that cannot be built is logged", async (t) => {
+test("a Hyprland appearance that cannot be built is logged", async (t) => {
 	const error = t.mock.method(console, "error", () => {})
-	const state = await fixture({ tmux: false })
+	const state = await appearance_fixture({ tmux: false })
 	state.options.theme.roundness = {
 		...state.options.theme.roundness,
 		peek: () => {
 			throw new Error("broken")
 		},
 	}
-	state.module.default()
+	state.start()
 	await tick()
 	assert.deepEqual(
 		error.mock.calls.map((call) => call.arguments[0]),
@@ -418,50 +507,63 @@ test("a hyprland appearance that cannot be built is logged", async (t) => {
 	assert.deepEqual(state.messages, [])
 })
 
-test("a wallpaper palette updates both schemes inside one CSS batch", async () => {
-	const state = await fixture({ tmux: false, autotheme: true })
-	state.module.default()
+test("a wallpaper palette updates both schemes after CSS initialization", async () => {
+	const state = await appearance_fixture({ tmux: false, autotheme: true })
+	await start_main(state.start, state.events)
 	await tick()
-	const expected: string[] = []
+	assert.equal(state.events[1], "css:init")
+	assert.equal(state.events.filter((event) => event === "css:init").length, 1)
+	const expected = new Map<string, string>()
 	for (const [scheme, prefix] of [
 		["dark", "d"],
 		["light", "l"],
 	])
-		expected.push(
-			`theme.${scheme}.bg=${prefix}bg`,
-			`theme.${scheme}.fg=${prefix}fg`,
-			`theme.${scheme}.widget=${prefix}widget`,
-			`theme.${scheme}.border=${prefix}border`,
-			`theme.${scheme}.primary.bg=${prefix}primary_bg`,
-			`theme.${scheme}.primary.fg=${prefix}primary_fg`,
-			`theme.${scheme}.error.bg=${prefix}error_bg`,
-		)
-	assert.deepEqual(state.sets, expected)
-	assert.deepEqual(state.css, ["init", "begin", "end"])
+		for (const [name, value] of Object.entries(palette(prefix))) {
+			const key = name
+				.replace("primary_", "primary.")
+				.replace("error_", "error.")
+			expected.set(`theme.${scheme}.${key}`, value)
+		}
+
+	const actual = new Map<string, unknown>()
+	for (const scheme of ["dark", "light"] as const) {
+		const colors = state.options.theme[scheme]
+		for (const name of ["bg", "fg", "widget", "border"] as const)
+			actual.set(`theme.${scheme}.${name}`, colors[name].peek())
+		for (const name of ["bg", "fg"] as const)
+			actual.set(`theme.${scheme}.primary.${name}`, colors.primary[name].peek())
+		actual.set(`theme.${scheme}.error.bg`, colors.error.bg.peek())
+	}
+	assert.deepEqual(actual, expected)
 })
 
 test("palette sampling decodes off the main loop and drops results for a replaced wallpaper", async () => {
-	const state = await fixture({
+	const state = await appearance_fixture({
 		tmux: false,
 		autotheme: true,
 		defer_decode: true,
 	})
-	state.module.default()
+	state.start()
 	await tick()
 	assert.equal(state.pending_decodes.length, 1)
 	assert.deepEqual(state.sets, [])
+
 	state.bump_revision()
 	await tick()
 	assert.equal(state.pending_decodes.length, 2)
+
 	state.pending_decodes.shift()!()
 	await tick()
 	assert.deepEqual(state.sets, [])
 	assert.equal(state.closes(), 1)
+
 	state.pending_decodes.shift()!()
 	await tick()
 	assert.equal(state.sets.length, 14)
 	assert.equal(state.closes(), 2)
+
 	state.bump_revision()
+	await tick()
 	state.options.autotheme.set(false)
 	state.sets.length = 0
 	state.pending_decodes.shift()!()
@@ -472,12 +574,11 @@ test("palette sampling decodes off the main loop and drops results for a replace
 test("palette sampling accepts setter-sized wallpapers and rejects sources outside its bounds", async (t) => {
 	const logged: unknown[][] = []
 	t.mock.method(console, "error", capture_log(logged))
-	const option = (value) => ({
-		peek: () => value,
-		set() {},
-		subscribe() {},
-		id: String(value),
-	})
+	const option = (initial) => {
+		const [value, set] = gnim.createState(initial)
+		return Object.assign(value, { set, id: String(initial) })
+	}
+
 	const colors = () => ({
 		bg: option("#123456"),
 		fg: option("#ffffff"),
@@ -486,6 +587,7 @@ test("palette sampling accepts setter-sized wallpapers and rejects sources outsi
 		primary: { bg: option("#123456"), fg: option("#ffffff") },
 		error: { bg: option("#123456") },
 	})
+
 	const palette_colors = {
 		bg: "#123456",
 		fg: "#ffffff",
@@ -495,13 +597,14 @@ test("palette sampling accepts setter-sized wallpapers and rejects sources outsi
 		primary_fg: "#ffffff",
 		error_bg: "#123456",
 	}
+
 	let dimensions = [6000, 6000]
 	let bytes = 64 * 1024 * 1024
-	let revision = 0
-	let changed
+	const [revision, set_revision] = gnim.createState(0)
 	let info_checks = 0
 	let sampled = 0
 	const messages: string[] = []
+
 	const theme = {
 		scheme: option("dark"),
 		dark: colors(),
@@ -512,16 +615,23 @@ test("palette sampling accepts setter-sized wallpapers and rejects sources outsi
 		blur: option(false),
 		shadows: option(false),
 	}
+
 	const imports = {
-		"ags/process": { execAsync: async () => "" },
+		"$lib/subprocess": {
+			has_program: () => false,
+			run_command: async () => result.ok(""),
+		},
 		"$lib/app": { default: { iconTheme: "" } },
 		"gi://Gio": {
 			default: {
 				File: {
-					new_for_path: () => ({ read: () => ({ close: () => true }) }),
+					new_for_path: () => ({
+						read_async: async () => ({ close: () => true }),
+					}),
 				},
 				Settings: class {
 					connect() {}
+
 					get_string(key) {
 						return key === "icon-theme" ? "" : "prefer-dark"
 					}
@@ -531,7 +641,8 @@ test("palette sampling accepts setter-sized wallpapers and rejects sources outsi
 		"gi://GdkPixbuf": {
 			default: {
 				Pixbuf: {
-					get_file_info: () => {
+					get_file_info_async: (_path, _cancel, done) => done(null, {}),
+					get_file_info_finish: () => {
 						info_checks++
 						return [{}, ...dimensions]
 					},
@@ -549,7 +660,6 @@ test("palette sampling accepts setter-sized wallpapers and rejects sources outsi
 			},
 		},
 		"gi://GLib": { default: { find_program_in_path: () => null } },
-		style: { init_css() {}, begin_css_batch() {}, end_css_batch() {} },
 		"$lib/colors": {
 			build_wallpaper_palette: (samples) => {
 				assert.equal(samples.length, 1)
@@ -557,9 +667,7 @@ test("palette sampling accepts setter-sized wallpapers and rejects sources outsi
 				return { dark: palette_colors, light: palette_colors }
 			},
 		},
-		"$lib/env": { default: { init: () => ({ ok: true }) } },
 		"$lib/time": { debounce: immediate_debounce },
-		"$lib/textures": { get_file_size: () => bytes },
 		"$lib/hyprland": with_hyprland_command({
 			hyprland: {
 				connect() {},
@@ -571,37 +679,39 @@ test("palette sampling accepts setter-sized wallpapers and rejects sources outsi
 		}),
 		"$lib/wallpaper": {
 			wallpaper_path: "/wall",
-			wallpaper_revision: {
-				peek: () => revision,
-				subscribe: (fn) => {
-					changed = fn
-				},
-			},
-		},
-		"$service/bluetooth_agent": {
-			start_bluetooth_agent: () => ({ ok: true, value: undefined }),
+			wallpaper_revision: revision,
 		},
 		"$shell/options": {
 			default: {
 				theme,
-				autotheme: { peek: () => true, subscribe() {} },
+				autotheme: option(true),
 				hyprland: { gaps: option(2), inactiveBorder: option("#000000") },
 			},
 		},
-		"$lib/options": { subscribe_options() {} },
+		"$lib/option_schema": { subscribe_options() {} },
 	}
+
 	const files = await load_module(
 		"lib/files.ts",
 		{ "gi://Gio": imports["gi://Gio"], "gi://GLib": imports["gi://GLib"] },
 		createContext({ console }),
 	)
+
 	const module = await load_module(
-		"shell/startup.ts",
-		{ ...imports, "$lib/files": files },
+		"shell/appearance.ts",
+		{
+			...imports,
+			"$lib/files": { ...files, file_size: () => result.ok(bytes) },
+			"$lib/wallpaper": {
+				...imports["$lib/wallpaper"],
+				...(await load_decoder(imports, files)),
+			},
+		},
 		createContext({ console: { error() {} } }),
 	)
-	const started = module.default()
-	assert.equal(started.ok, true, String(started.err))
+
+	module.default()
+
 	await tick()
 	assert.deepEqual(messages, [
 		'eval hl.config({ general = { border_size = 1, gaps_out = 12, gaps_in = 6, col = { active_border = "rgba(123456ff)", inactive_border = "rgba(000000ff)" } }, decoration = { rounding = 12, shadow = { enabled = false }, blur = { enabled = false } } })',
@@ -609,9 +719,9 @@ test("palette sampling accepts setter-sized wallpapers and rejects sources outsi
 	assert.equal(sampled, 1)
 	assert.equal(info_checks, 1)
 	assert.equal(logged.length, 0)
+
 	dimensions = [6400, 6400]
-	revision++
-	changed()
+	set_revision((current) => current + 1)
 	await tick()
 	assert.equal(sampled, 1)
 	assert.equal(info_checks, 2)
@@ -624,10 +734,21 @@ test("palette sampling accepts setter-sized wallpapers and rejects sources outsi
 			],
 		],
 	)
+
 	bytes++
-	revision++
-	changed()
+	set_revision((current) => current + 1)
 	await tick()
 	assert.equal(info_checks, 2)
 	assert.equal(sampled, 1)
+
+	bytes = 0
+	set_revision((current) => current + 1)
+	await tick()
+	assert.equal(info_checks, 2)
+
+	dimensions = [96, 96]
+	bytes = 100
+	set_revision((current) => current + 1)
+	await tick()
+	assert.equal(sampled, 2)
 })

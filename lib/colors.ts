@@ -31,6 +31,8 @@ type oklch = {
 	h: number
 }
 
+export const hex_color_pattern = /^#[0-9a-f]{6}$/i
+
 const hue_bin_count = 24
 const min_chroma = 0.025
 const smoothing_weights = [
@@ -78,6 +80,7 @@ function rgb_to_oklab({ r, g, b }: rgb): oklab {
 	const red = srgb_to_linear(r)
 	const green = srgb_to_linear(g)
 	const blue = srgb_to_linear(b)
+
 	const l = Math.cbrt(
 		0.4122214708 * red + 0.5363325363 * green + 0.0514459929 * blue,
 	)
@@ -87,7 +90,6 @@ function rgb_to_oklab({ r, g, b }: rgb): oklab {
 	const s = Math.cbrt(
 		0.0883024619 * red + 0.2817188376 * green + 0.6299787005 * blue,
 	)
-
 	return {
 		l: 0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
 		a: 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
@@ -107,13 +109,14 @@ function linear_rgb_from_oklch({ l, c, h }: oklch): rgb {
 	const angle = radians(h)
 	const a = c * Math.cos(angle)
 	const b = c * Math.sin(angle)
+
 	const l_root = l + 0.3963377774 * a + 0.2158037573 * b
 	const m_root = l - 0.1055613458 * a - 0.0638541728 * b
 	const s_root = l - 0.0894841775 * a - 1.291485548 * b
+
 	const l_cube = l_root ** 3
 	const m_cube = m_root ** 3
 	const s_cube = s_root ** 3
-
 	return {
 		r: 4.0767416621 * l_cube - 3.3077115913 * m_cube + 0.2309699292 * s_cube,
 		g: -1.2684380046 * l_cube + 2.6097574011 * m_cube - 0.3413193965 * s_cube,
@@ -133,7 +136,6 @@ function oklch_to_rgb(color: oklch): rgb {
 		chroma *= 0.92
 		linear = linear_rgb_from_oklch({ ...color, c: chroma })
 	}
-
 	return {
 		r: clamp(linear_to_srgb(clamp(linear.r))),
 		g: clamp(linear_to_srgb(clamp(linear.g))),
@@ -141,11 +143,12 @@ function oklch_to_rgb(color: oklch): rgb {
 	}
 }
 
+export function hex_byte(byte: number): string {
+	return byte.toString(16).padStart(2, "0")
+}
+
 function to_hex({ r, g, b }: rgb) {
-	const channel = (value: number) =>
-		Math.round(clamp(value) * 255)
-			.toString(16)
-			.padStart(2, "0")
+	const channel = (value: number) => hex_byte(Math.round(clamp(value) * 255))
 	return `#${channel(r)}${channel(g)}${channel(b)}`
 }
 
@@ -177,6 +180,7 @@ function black_or_white(background: rgb) {
 
 function readable_text(background: rgb, hue: number, tinted: boolean) {
 	if (!tinted) return black_or_white(background)
+
 	const dark = color_at(0.15, 0.012, hue)
 	const light = color_at(0.97, 0.008, hue)
 	const dark_contrast = contrast_ratio(background, dark)
@@ -198,16 +202,18 @@ function build_theme(
 ): theme_colors {
 	const surface_chroma = Math.min(0.018, accent_chroma * 0.15)
 	const border_chroma = Math.min(0.035, accent_chroma * 0.28)
+
 	const bg = color_at(dark ? 0.15 : 0.98, surface_chroma, hue)
 	const fg = color_at(dark ? 0.93 : 0.2, Math.min(0.015, surface_chroma), hue)
 	const border = color_at(dark ? 0.58 : 0.48, border_chroma, hue)
+
 	const primary_bg = color_at(
 		primary_lightness(accent_chroma, dark),
 		accent_chroma,
 		hue,
 	)
-	const error_bg = color_at(dark ? 0.68 : 0.53, 0.17, 25)
 
+	const error_bg = color_at(dark ? 0.68 : 0.53, 0.17, 25)
 	return {
 		bg: to_hex(bg),
 		fg: to_hex(fg),
@@ -219,12 +225,13 @@ function build_theme(
 	}
 }
 
-function dominant_hue(labs: oklch[]) {
+function dominant_hue(colors: oklch[]) {
 	const bin_scores = Array.from({ length: hue_bin_count }, () => 0)
 	const bin_size = 360 / hue_bin_count
 
-	for (const color of labs) {
+	for (const color of colors) {
 		if (color.c < min_chroma || color.l < 0.08 || color.l > 0.96) continue
+
 		const bin = Math.floor(color.h / bin_size) % hue_bin_count
 		const chroma_weight = 0.65 + 0.35 * Math.min(color.c / 0.18, 1)
 		const tone_weight =
@@ -234,13 +241,16 @@ function dominant_hue(labs: oklch[]) {
 
 	const smoothed = bin_scores.map((_score, bin) => {
 		let score = 0
+
 		for (const [offset, weight] of smoothing_weights) {
 			const neighbor = (bin + offset + hue_bin_count) % hue_bin_count
 			score += bin_scores[neighbor] * weight
 		}
 		return score
 	})
+
 	const best_score = Math.max(...smoothed)
+
 	if (best_score <= 0) return null
 
 	const best_bin = smoothed.indexOf(best_score)
@@ -249,6 +259,7 @@ function dominant_hue(labs: oklch[]) {
 
 function percentile(values: number[], position: number) {
 	if (values.length === 0) return 0
+
 	const sorted = [...values].sort((a, b) => a - b)
 	const index = Math.min(
 		sorted.length - 1,
@@ -257,25 +268,18 @@ function percentile(values: number[], position: number) {
 	return sorted[index]
 }
 
-function chroma_vector(labs: oklch[]) {
-	return labs.reduce(
-		(sum, color) => ({
-			a: sum.a + color.c * Math.cos(radians(color.h)),
-			b: sum.b + color.c * Math.sin(radians(color.h)),
-		}),
-		{ a: 0, b: 0 },
-	)
-}
-
-function sample_accent(labs: oklch[], target_hue: number) {
+function sample_accent(colors: oklch[], target_hue: number) {
 	const sample = { x: 0, y: 0, chroma: 0, weight: 0, chromas: [] as number[] }
-	for (const color of labs) {
+
+	for (const color of colors) {
 		const distance = hue_distance(color.h, target_hue)
 		if (color.c < min_chroma || distance > 42) continue
+
 		const proximity = 1 - distance / 42
 		const weight =
 			(0.6 + 0.4 * Math.min(color.c / 0.18, 1)) * (0.4 + 0.6 * proximity)
 		const angle = radians(color.h)
+
 		sample.x += Math.cos(angle) * weight
 		sample.y += Math.sin(angle) * weight
 		sample.chroma += color.c * weight
@@ -290,21 +294,28 @@ export function build_wallpaper_palette(
 ): wallpaper_palette | null {
 	if (pixels.length === 0) return null
 
-	const labs = pixels.map(rgb_to_oklab).map(oklab_to_oklch)
-	const global = chroma_vector(labs)
-	const global_hue = hue_of(global.a, global.b)
-	const sample = sample_accent(labs, dominant_hue(labs) ?? global_hue)
-	const sampled = sample.weight > 0
-	const hue = sampled ? hue_of(sample.x, sample.y) : global_hue
-	const mean_chroma = sampled
-		? sample.chroma / sample.weight
-		: Math.hypot(global.a, global.b) / pixels.length
-	const sampled_chroma = Math.max(mean_chroma, percentile(sample.chromas, 0.9))
+	const colors: oklch[] = []
+	let a = 0
+	let b = 0
+
+	for (const pixel of pixels) {
+		const color = oklab_to_oklch(rgb_to_oklab(pixel))
+		colors.push(color)
+		const angle = radians(color.h)
+		a += color.c * Math.cos(angle)
+		b += color.c * Math.sin(angle)
+	}
+
+	const sample = sample_accent(colors, dominant_hue(colors) ?? hue_of(a, b))
+	const sampled_chroma =
+		sample.weight > 0
+			? Math.max(sample.chroma / sample.weight, percentile(sample.chromas, 0.9))
+			: 0
+
 	const coverage = sample.chromas.length / pixels.length
 	const is_neutral = sampled_chroma < 0.04 || coverage < 0.005
-	const palette_hue = is_neutral ? 0 : hue
+	const palette_hue = is_neutral ? 0 : hue_of(sample.x, sample.y)
 	const accent_chroma = is_neutral ? 0 : clamp(sampled_chroma * 1.2, 0.06, 0.17)
-
 	return {
 		dark: build_theme(palette_hue, accent_chroma, true),
 		light: build_theme(palette_hue, accent_chroma, false),

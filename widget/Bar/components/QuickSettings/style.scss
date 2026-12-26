@@ -1,5 +1,7 @@
 @use "../../../../style/base" as *;
 
+$player-thickness: calc(6px * var(--scale, 1));
+
 window#wifi-auth,
 window#bluetooth-auth {
 	box {
@@ -22,7 +24,7 @@ window#bluetooth-auth {
 		border-radius: var(--radius);
 		color: var(--fg);
 		background-color: var(--widget-bg);
-		box-shadow: inset 0 0 0 var(--border-width) var(--border-color);
+		box-shadow: $inset-border;
 		padding: var(--padding);
 	}
 
@@ -31,7 +33,7 @@ window#bluetooth-auth {
 	}
 
 	.auth-status {
-		color: color-mix(in srgb, var(--fg) 70%, transparent);
+		color: fg-alpha(70%);
 
 		&.invalid {
 			color: var(--error-bg);
@@ -70,7 +72,12 @@ window#bluetooth-auth .pairing-code {
 
 window#quicksettings {
 	button.arrow image {
+		transform: rotate(0deg);
 		transition: transform var(--transition);
+
+		&.open {
+			transform: rotate(90deg);
+		}
 	}
 	.quicksettings {
 		@extend %floating;
@@ -93,7 +100,7 @@ window#quicksettings {
 
 		box.header {
 			@include spacing(0.5);
-			color: color-mix(in srgb, var(--fg) 85%, transparent);
+			color: fg-alpha(85%);
 		}
 
 		box.sliders-box {
@@ -122,7 +129,7 @@ window#quicksettings {
 
 					&.muted highlight {
 						background-image: none;
-						background-color: color-mix(in srgb, var(--fg) 80%, transparent);
+						background-color: fg-alpha(80%);
 					}
 				}
 			}
@@ -138,8 +145,7 @@ window#quicksettings {
 				&.app-mixer box.mixer-item {
 					padding: calc(var(--spacing) / 2);
 
-					scale trough highlight,
-					scale trough progress {
+					scale trough highlight {
 						background-color: var(--primary-bg);
 					}
 				}
@@ -207,8 +213,8 @@ window#quicksettings {
 			label.device-detail {
 				padding: calc(var(--padding) * 0.2) calc(var(--padding) * 0.7);
 				border-radius: calc(var(--radius) / 2);
-				background-color: color-mix(in srgb, var(--fg) 10%, transparent);
-				color: color-mix(in srgb, var(--fg) 70%, transparent);
+				background-color: fg-alpha(10%);
+				color: fg-alpha(70%);
 				font-size: 0.75em;
 				font-weight: bold;
 
@@ -220,7 +226,7 @@ window#quicksettings {
 
 		%toggle {
 			background-color: var(--widget-bg);
-			border: var(--border-width) solid var(--border-color);
+			border: $theme-border;
 			box-shadow: var(--neu-button-highlight), var(--neu-button-shadow);
 			border-radius: var(--radius);
 			transition: var(--transition);
@@ -251,7 +257,7 @@ window#quicksettings {
 				padding: var(--padding);
 
 				&:active {
-					box-shadow: inset 0 0 0 var(--border-width) var(--border-color);
+					box-shadow: $inset-border;
 					background-image: var(--active-gradient);
 					background-color: var(--primary-bg);
 					color: var(--primary-fg);
@@ -261,8 +267,7 @@ window#quicksettings {
 			&.active {
 				background-color: var(--primary-bg);
 				box-shadow:
-					inset 0 0 0 var(--border-width) var(--border-color),
-					var(--neu-button-active-highlight),
+					$inset-border, var(--neu-button-active-highlight),
 					var(--neu-button-active-shadow);
 
 				label,
@@ -278,7 +283,7 @@ window#quicksettings {
 			> button {
 				&:first-child {
 					border-radius: var(--radius) 0 0 var(--radius);
-					border-right: var(--border-width) solid var(--border-color);
+					border-right: $theme-border;
 				}
 
 				&:last-child {
@@ -310,6 +315,10 @@ window#quicksettings {
 					box-shadow: 2px 2px 2px 0 var(--shadow-color);
 					border-radius: calc(var(--radius) * 0.8);
 					margin-right: var(--padding);
+
+					&.empty {
+						background-color: var(--bg);
+					}
 				}
 
 				> box.vertical {
@@ -322,7 +331,7 @@ window#quicksettings {
 				}
 
 				label.artist {
-					color: color-mix(in srgb, var(--fg) 80%, transparent);
+					color: fg-alpha(80%);
 					font-size: 0.9em;
 				}
 
@@ -339,19 +348,18 @@ window#quicksettings {
 					margin: 0 calc(var(--spacing) / 2);
 					trough {
 						border: none;
-						min-height: calc(6px * var(--scale, 1));
+						min-height: $player-thickness;
 						margin-top: var(--spacing);
 						margin-bottom: var(--spacing);
 
-						highlight,
-						progress {
-							min-height: calc(6px * var(--scale, 1));
+						highlight {
+							min-height: $player-thickness;
 						}
 					}
 
 					slider {
-						min-height: calc(6px * var(--scale, 1));
-						min-width: calc(6px * var(--scale, 1));
+						min-height: $player-thickness;
+						min-width: $player-thickness;
 						margin: 0;
 					}
 				}

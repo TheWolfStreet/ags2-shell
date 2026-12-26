@@ -1,6 +1,7 @@
+diff --git a/src/hyprland.vala b/src/hyprland.vala
 --- a/src/hyprland.vala
 +++ b/src/hyprland.vala
-@@ -138,6 +138,10 @@
+@@ -138,7 +138,17 @@
          stream.read_line_async.begin(Priority.DEFAULT, null, (_, res) => {
                  try {
                      var line = stream.read_line_async.end(res);
@@ -8,10 +9,17 @@
 +                        reconnect_socket();
 +                        return;
 +                    }
++                    bool title = line.has_prefix("windowtitle");
++                    if (!title) {
++                        event_revision++;
++                        pending_events++;
++                    }
                      handle_event.begin(line, (_, res) => {
++                        if (!title) pending_events--;
                          try {
                              handle_event.end(res);
-@@ -148,10 +152,36 @@
+                         } catch (Error err) {
+@@ -148,10 +158,185 @@
                      watch_socket(stream);
                  } catch (Error err) {
                      critical(err.message);
@@ -20,31 +28,212 @@
              });
      }
  
++    private const uint retry_ms = 500;
++    private uint event_revision;
++    private uint pending_events;
++    private uint client_reads;
++    private uint client_applied;
++
 +    private void reconnect_socket() {
-+        Timeout.add(500, () => {
++        socket2 = null;
++        Timeout.add(retry_ms, () => {
 +            var conn = connection("socket2");
 +            if (conn == null) {
 +                return Source.CONTINUE;
 +            }
 +            socket2 = conn;
 +            watch_socket(new DataInputStream(conn.input_stream));
-+            resync.begin((_, res) => {
-+                try {
-+                    resync.end(res);
-+                } catch (Error err) {
-+                    critical(err.message);
-+                }
-+            });
++            resync.begin(conn);
 +            return Source.REMOVE;
 +        });
 +    }
 +
-+    private async void resync() throws Error {
-+        yield sync_monitors();
-+        yield sync_workspaces();
-+        yield sync_clients();
++    private async Json.Node snapshot_query(string command) throws Error {
++        string? reply = yield message_async(command);
++        if (reply == null || reply == "")
++            throw new IOError.INVALID_DATA("Empty response to %s", command);
++        return Json.from_string(reply);
++    }
++
++    private async void resync(SocketConnection conn) {
++        if (conn != socket2) return;
++        var revision = event_revision;
++        try {
++            var mons = yield snapshot_query("j/monitors");
++            var spaces = yield snapshot_query("j/workspaces");
++            var active = yield snapshot_query("j/activeworkspace");
++            var window = yield snapshot_query("j/activewindow");
++            var read = ++client_reads;
++            var windows = yield snapshot_query("j/clients");
++            if (conn != socket2) return;
++            if (revision == event_revision && pending_events == 0 && read > client_applied) {
++                if (mons.get_node_type() != Json.NodeType.ARRAY ||
++                    spaces.get_node_type() != Json.NodeType.ARRAY ||
++                    windows.get_node_type() != Json.NodeType.ARRAY ||
++                    active.get_node_type() != Json.NodeType.OBJECT ||
++                    window.get_node_type() != Json.NodeType.OBJECT)
++                    throw new IOError.INVALID_DATA("Invalid Hyprland snapshot");
++                reconcile(mons.get_array(), spaces.get_array(), windows.get_array(),
++                    active.get_object(), window.get_object());
++                client_applied = read;
++                event("resync", "");
++                return;
++            }
++        } catch (Error err) {
++            warning("Could not refresh Hyprland: %s", err.message);
++        }
++        Timeout.add(retry_ms, () => {
++            resync.begin(conn);
++            return Source.REMOVE;
++        });
++    }
++
++    private void reconcile(Json.Array mons, Json.Array spaces, Json.Array windows,
++                           Json.Object active, Json.Object window) throws Error {
++        var next_monitors = new HashTable<int, Monitor>(direct_hash, direct_equal);
++        var next_workspaces = new HashTable<int, Workspace>(direct_hash, direct_equal);
++        var next_clients = new HashTable<string, Client>(str_hash, str_equal);
++        Monitor? focused = null;
++        foreach (var node in mons.get_elements()) {
++            var obj = node.get_object();
++            if (obj == null || !obj.has_member("id") || !obj.has_member("name"))
++                throw new IOError.INVALID_DATA("Missing monitor id or name");
++            var id = (int)obj.get_int_member("id");
++            var known = _monitors.get(id);
++            var monitor = known != null && known.name == obj.get_string_member("name")
++                ? known : new Monitor();
++            next_monitors.insert(id, monitor);
++            if (obj.get_boolean_member("focused")) focused = monitor;
++        }
++        foreach (var node in spaces.get_elements()) {
++            var obj = node.get_object();
++            if (obj == null || !obj.has_member("id"))
++                throw new IOError.INVALID_DATA("Missing workspace id");
++            var id = (int)obj.get_int_member("id");
++            next_workspaces.insert(id, _workspaces.get(id) ?? new Workspace());
++        }
++        foreach (var node in windows.get_elements()) {
++            var obj = node.get_object();
++            if (obj == null || !obj.has_member("address"))
++                throw new IOError.INVALID_DATA("Missing client address");
++            var addr = obj.get_string_member("address").replace("0x", "");
++            next_clients.insert(addr, _clients.get(addr) ?? new Client());
++        }
++
++        var old_monitors = _monitors;
++        var old_workspaces = _workspaces;
++        var old_clients = _clients;
++        _monitors = next_monitors;
++        _workspaces = next_workspaces;
++        _clients = next_clients;
++        var moved = new List<Client>();
++        bool monitors_changed = false;
++        bool workspaces_changed = false;
++        bool clients_changed = false;
++        foreach (var node in windows.get_elements()) {
++            var obj = node.get_object();
++            var client = get_client(obj.get_string_member("address"));
++            var previous = client.workspace;
++            client.sync(obj);
++            if (previous != client.workspace && client.workspace != null && old_clients.contains(client.address))
++                moved.prepend(client);
++        }
++        foreach (var node in spaces.get_elements()) {
++            var obj = node.get_object();
++            var ws = get_workspace((int)obj.get_int_member("id"));
++            var previous = ws.monitor;
++            ws.sync(obj);
++            if (previous != ws.monitor) workspaces_changed = true;
++        }
++        foreach (var node in mons.get_elements()) {
++            var obj = node.get_object();
++            get_monitor((int)obj.get_int_member("id")).sync(obj);
++        }
++        focused_monitor = focused;
++        focused_workspace = active.has_member("id") ? get_workspace((int)active.get_int_member("id")) : null;
++        focused_client = window.has_member("address") ? get_client(window.get_string_member("address")) : null;
++
++        old_clients.foreach((addr, client) => {
++            if (!_clients.contains(addr)) {
++                client.removed();
++                client_removed(addr);
++                clients_changed = true;
++            }
++        });
++        old_workspaces.foreach((id, ws) => {
++            if (!_workspaces.contains(id)) {
++                ws._clients = new List<weak Client>();
++                ws.removed();
++                workspace_removed(id);
++                workspaces_changed = true;
++            }
++        });
++        old_monitors.foreach((id, monitor) => {
++            if (_monitors.get(id) != monitor) {
++                monitor.removed();
++                monitor_removed(id);
++                monitors_changed = true;
++            }
++        });
++        foreach (var monitor in monitors) {
++            if (old_monitors.get(monitor.id) != monitor) {
++                monitor_added(monitor);
++                monitors_changed = true;
++            }
++        }
++        foreach (var ws in workspaces) {
++            if (!old_workspaces.contains(ws.id)) {
++                workspace_added(ws);
++                workspaces_changed = true;
++            }
++        }
++        foreach (var client in clients) {
++            if (!old_clients.contains(client.address)) {
++                client_added(client);
++                clients_changed = true;
++            }
++        }
++        foreach (var client in moved) {
++            client_moved(client, client.workspace);
++            client.moved_to(client.workspace);
++        }
++        if (monitors_changed) notify_property("monitors");
++        if (workspaces_changed) notify_property("workspaces");
++        if (clients_changed) notify_property("clients");
 +    }
 +
      private void write_socket(
          string message,
          out SocketConnection conn,
+@@ -287,8 +472,11 @@
+     }
+ 
+     public async void sync_clients() throws Error {
++        var read = ++client_reads;
+         var str = yield message_async("j/clients");
+         var arr = Json.from_string(str).get_array();
++        if (read < client_applied) return;
++        client_applied = read;
+         foreach (var obj in arr.get_elements()) {
+             var addr = obj.get_object().get_string_member("address");
+             var c = get_client(addr);
+diff --git a/src/workspace.vala b/src/workspace.vala
+--- a/src/workspace.vala
++++ b/src/workspace.vala
+@@ -40,8 +40,14 @@
+         last_client = hyprland.get_client(obj.get_string_member("lastwindow"));
+ 
+         var list = filter_clients();
+-        if (_clients.length() != list.length()) {
+-            _clients = list.copy();
++        unowned List<weak Client> old = _clients;
++        unowned List<weak Client> next = list;
++        while (old != null && next != null && old.data == next.data) {
++            old = old.next;
++            next = next.next;
++        }
++        if (old != null || next != null) {
++            _clients = (owned)list;
+             notify_property("clients");
+         }
+     }

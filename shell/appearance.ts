@@ -1,37 +1,38 @@
-import { execAsync } from "ags/process"
+import app from "$lib/app"
 
 import Gio from "gi://Gio"
 import GdkPixbuf from "gi://GdkPixbuf"
 import GLib from "gi://GLib"
 
-import { begin_css_batch, end_css_batch, init_css } from "style"
+import { has_program, run_command } from "$lib/subprocess"
 import {
 	build_wallpaper_palette,
 	type rgb,
 	type wallpaper_palette,
 } from "$lib/colors"
-import app from "$lib/app"
-import env from "$lib/env"
-import {
-	attempt,
-	attempt_async,
-	err,
-	log_error,
-	ok,
-	type result,
-} from "$lib/result"
+import { attempt_async, err, log_error, type result } from "$lib/result"
 import { debounce } from "$lib/time"
-import { get_file_size } from "$lib/textures"
-import { max_image_bytes, valid_image_dimensions } from "$lib/files"
+import {
+	file_size,
+	is_not_found_error,
+	max_image_bytes,
+	valid_image,
+} from "$lib/files"
 import { hyprland, hyprland_command } from "$lib/hyprland"
 import { lua_string } from "$lib/lua"
-import { wallpaper_path, wallpaper_revision } from "$lib/wallpaper"
-import { start_bluetooth_agent } from "$service/bluetooth_agent"
+import {
+	decode_scaled,
+	read_image_info,
+	wallpaper_path,
+	wallpaper_revision,
+} from "$lib/wallpaper"
+import { subscribe_options } from "$lib/option_schema"
 
-import { subscribe_options } from "$lib/options"
 import options from "$shell/options"
 
 const { scheme, dark, light } = options.theme
+const sample_size = 96
+const wallpaper_theme_delay_ms = 180
 
 const settings = new Gio.Settings({
 	schema: "org.gnome.desktop.interface",
@@ -45,17 +46,24 @@ function primary_colors() {
 	return { bg: primary.bg.peek(), fg: primary.fg.peek() }
 }
 
-function primary_color() {
-	return primary_colors().bg
-}
-
 function serialized(task: () => Promise<void>, tag: string) {
-	let queue = Promise.resolve()
-	return () => {
-		queue = queue.then(async () => {
-			log_error(await attempt_async(task), tag)
-		})
-		return queue
+	let running = false
+	let dirty = false
+	return async () => {
+		if (running) {
+			dirty = true
+			return
+		}
+
+		running = true
+		try {
+			do {
+				dirty = false
+				log_error(await attempt_async(task), tag)
+			} while (dirty)
+		} finally {
+			running = false
+		}
 	}
 }
 
@@ -95,21 +103,25 @@ function sync_icon_theme() {
 	const candidate = suffixes
 		.map((suffix) => base_theme + suffix)
 		.find((theme) => icon_theme_exists(theme))
+
 	const target = candidate ?? current_theme
 	if (app.iconTheme !== target) app.iconTheme = target
 	if (target !== current_theme) settings.set_string("icon-theme", target)
 }
 
 function tmux(args: string[]): Promise<result<string>> {
-	return attempt_async(() => execAsync(["tmux", ...args]))
+	return run_command(["tmux", ...args])
 }
 
 async function sync_tmux_accent() {
+	if (!options.tmux.accent.peek()) return
+
 	const { bg, fg } = primary_colors()
 	const accents: [string, string][] = [
 		["@main_accent", bg],
 		["@main_accent_fg", fg],
 	]
+
 	for (const [name, value] of accents) {
 		const global = await tmux(["set", "-g", name, value])
 		if (!global.ok)
@@ -121,6 +133,7 @@ async function sync_tmux_accent() {
 		console.debug("startup.tmux: No tmux sessions to sync", sessions.err)
 		return
 	}
+
 	for (const session of sessions.value.split("\n").filter(Boolean))
 		for (const [name, value] of accents) {
 			const updated = await tmux(["set-option", "-t", session, name, value])
@@ -143,17 +156,18 @@ const sync_tmux = debounce(
 )
 
 function start_tmux_accent_sync() {
-	if (GLib.find_program_in_path("tmux") === null) return
+	if (!has_program("tmux")) return
+
 	const sync_if_enabled = () => {
 		if (options.tmux.accent.peek()) sync_tmux.call()
+		else sync_tmux.cancel()
 	}
+
 	sync_if_enabled()
-	options.tmux.accent.subscribe(sync_if_enabled)
-	dark.primary.bg.subscribe(sync_if_enabled)
-	dark.primary.fg.subscribe(sync_if_enabled)
-	light.primary.bg.subscribe(sync_if_enabled)
-	light.primary.fg.subscribe(sync_if_enabled)
-	scheme.subscribe(sync_if_enabled)
+	subscribe_options(
+		[options.tmux.accent, dark.primary, light.primary, scheme],
+		sync_if_enabled,
+	)
 }
 
 function hyprland_color(color: string) {
@@ -164,9 +178,10 @@ async function apply_hyprland_appearance() {
 	const { gaps, inactiveBorder } = options.hyprland
 	const { spacing, roundness, border, blur, shadows } = options.theme
 	const gaps_out = Math.floor(gaps.peek() * spacing.peek())
-	const colors = `col = { active_border = ${hyprland_color(primary_color())}, inactive_border = ${hyprland_color(inactiveBorder.peek())} }`
+	const colors = `col = { active_border = ${hyprland_color(primary_colors().bg)}, inactive_border = ${hyprland_color(inactiveBorder.peek())} }`
 	const general = `general = { border_size = ${border.width.peek()}, gaps_out = ${gaps_out}, gaps_in = ${Math.floor(gaps_out / 2)}, ${colors} }`
 	const decoration = `decoration = { rounding = ${roundness.peek()}, shadow = { enabled = ${shadows.peek()} }, blur = { enabled = ${blur.peek()} } }`
+
 	log_error(
 		await hyprland_command(`eval hl.config({ ${general}, ${decoration} })`),
 		"startup.hyprland: Failed to apply appearance",
@@ -175,17 +190,6 @@ async function apply_hyprland_appearance() {
 
 function start_hyprland_appearance_sync() {
 	const { spacing, roundness, border, blur, shadows } = options.theme
-	const dependencies = [
-		"hyprland",
-		spacing.id,
-		roundness.id,
-		border.width.id,
-		blur.id,
-		shadows.id,
-		dark.primary.bg.id,
-		light.primary.bg.id,
-		scheme.id,
-	]
 	const update = debounce(
 		100,
 		serialized(
@@ -193,55 +197,27 @@ function start_hyprland_appearance_sync() {
 			"startup.hyprland: Failed to synchronize appearance",
 		),
 	)
+
 	hyprland.connect("config-reloaded", () => update.call())
-	subscribe_options(options, dependencies, () => update.call())
+	subscribe_options(
+		[
+			options.hyprland,
+			spacing,
+			roundness,
+			border.width,
+			blur,
+			shadows,
+			dark.primary.bg,
+			light.primary.bg,
+			scheme,
+		],
+		() => update.call(),
+	)
 	update.call()
 }
 
-const sample_size = 96
-const wallpaper_theme_delay_ms = 180
 let last_wallpaper_revision = -1
 let sampling_revision = -1
-
-function close_wallpaper(stream: Gio.InputStream) {
-	log_error(
-		attempt(() => stream.close(null)),
-		"wallpaper.theme: Failed to close wallpaper",
-	)
-}
-
-async function sample_wallpaper_pixels(path: string): Promise<result<rgb[]>> {
-	const info = attempt(() => GdkPixbuf.Pixbuf.get_file_info(path))
-	if (!info.ok) return info
-
-	const [, source_width, source_height] = info.value
-	if (!valid_image_dimensions(source_width, source_height))
-		return err(new Error("Wallpaper dimensions exceed palette sampling limit"))
-
-	const stream = attempt(() => Gio.File.new_for_path(path).read(null))
-	if (!stream.ok) return stream
-	return new Promise((resolve) => {
-		const started = attempt(() =>
-			GdkPixbuf.Pixbuf.new_from_stream_at_scale_async(
-				stream.value,
-				sample_size,
-				sample_size,
-				true,
-				null,
-				(_source, decoded) => {
-					const pixbuf = attempt(() =>
-						GdkPixbuf.Pixbuf.new_from_stream_finish(decoded),
-					)
-					close_wallpaper(stream.value)
-					resolve(pixbuf.ok ? ok(collect_samples(pixbuf.value)) : pixbuf)
-				},
-			),
-		)
-		if (started.ok) return
-		close_wallpaper(stream.value)
-		resolve(started)
-	})
-}
 
 function collect_samples(pixbuf: GdkPixbuf.Pixbuf): rgb[] {
 	const pixels = pixbuf.get_pixels()
@@ -256,63 +232,80 @@ function collect_samples(pixbuf: GdkPixbuf.Pixbuf): rgb[] {
 		for (let x = 0; x < width; x++) {
 			const offset = y * rowstride + x * channels
 			if (has_alpha && pixels[offset + 3] < 32) continue
+
 			samples.push({
 				r: pixels[offset] / 255,
 				g: pixels[offset + 1] / 255,
 				b: pixels[offset + 2] / 255,
 			})
 		}
-
 	return samples
 }
 
 function apply_wallpaper_palette(palette: wallpaper_palette) {
-	begin_css_batch()
-	try {
-		for (const name of ["dark", "light"] as const) {
-			const target = options.theme[name]
-			const colors = palette[name]
-			target.bg.set(colors.bg)
-			target.fg.set(colors.fg)
-			target.widget.set(colors.widget)
-			target.border.set(colors.border)
-			target.primary.bg.set(colors.primary_bg)
-			target.primary.fg.set(colors.primary_fg)
-			target.error.bg.set(colors.error_bg)
-		}
-	} finally {
-		end_css_batch()
+	for (const name of ["dark", "light"] as const) {
+		const target = options.theme[name]
+		const colors = palette[name]
+		target.bg.set(colors.bg)
+		target.fg.set(colors.fg)
+		target.widget.set(colors.widget)
+		target.border.set(colors.border)
+		target.primary.bg.set(colors.primary_bg)
+		target.primary.fg.set(colors.primary_fg)
+		target.error.bg.set(colors.error_bg)
 	}
 }
 
 const update_wallpaper_theme = debounce(wallpaper_theme_delay_ms, async () => {
 	if (!options.autotheme.peek()) return
+
 	const path = wallpaper_path
-	const size = get_file_size(path)
-	if (!size) return
-	if (size > max_image_bytes) {
+	const size = file_size(path)
+	if (!size.ok) {
+		if (!is_not_found_error(size.err))
+			log_error(size, "wallpaper.theme: Failed to stat wallpaper")
+		return
+	}
+	if (!size.value) return
+	if (size.value > max_image_bytes) {
 		console.error("wallpaper.theme: Wallpaper exceeds palette sampling limit")
 		return
 	}
+
 	const revision = wallpaper_revision.peek()
 	if (revision === last_wallpaper_revision || revision === sampling_revision)
 		return
 
+	const failure = "wallpaper.theme: Failed to sample wallpaper"
+	const is_current = () =>
+		revision === wallpaper_revision.peek() && options.autotheme.peek()
 	sampling_revision = revision
-	const samples = await sample_wallpaper_pixels(path)
-	sampling_revision = -1
-	if (!log_error(samples, "wallpaper.theme: Failed to sample wallpaper")) return
-	if (revision !== wallpaper_revision.peek() || !options.autotheme.peek())
-		return
+	try {
+		const info = await read_image_info(path)
+		if (!log_error(info, failure) || !is_current()) return
 
-	const palette = build_wallpaper_palette(samples.value)
-	if (!palette) {
-		console.error("wallpaper.theme: Wallpaper contained no usable pixels")
-		return
+		if (!valid_image(info.value)) {
+			log_error(
+				err("Wallpaper dimensions exceed palette sampling limit"),
+				failure,
+			)
+			return
+		}
+
+		const image = await decode_scaled(path, sample_size)
+		if (!log_error(image, failure) || !is_current()) return
+
+		const palette = build_wallpaper_palette(collect_samples(image.value))
+		if (!palette) {
+			console.error("wallpaper.theme: Wallpaper contained no usable pixels")
+			return
+		}
+
+		apply_wallpaper_palette(palette)
+		last_wallpaper_revision = revision
+	} finally {
+		if (sampling_revision === revision) sampling_revision = -1
 	}
-
-	apply_wallpaper_palette(palette)
-	last_wallpaper_revision = revision
 })
 
 function start_wallpaper_theme() {
@@ -325,25 +318,16 @@ function start_wallpaper_theme() {
 			update_wallpaper_theme.cancel()
 		}
 	})
+
 	update_wallpaper_theme.call()
 }
 
-export default function start_shell(): result<void> {
-	const initialized = env.init()
-	if (!initialized.ok) return initialized
-	return attempt(() => {
-		init_css()
-		sync_color_scheme()
-		sync_icon_theme()
-		scheme.subscribe(sync_scheme)
-		settings.connect("changed::icon-theme", sync_icon_theme)
+export default function start_appearance() {
+	sync_scheme()
+	scheme.subscribe(sync_scheme)
+	settings.connect("changed::icon-theme", sync_icon_theme)
 
-		start_tmux_accent_sync()
-		start_wallpaper_theme()
-		start_hyprland_appearance_sync()
-		log_error(
-			start_bluetooth_agent(),
-			"bluetooth.agent: Failed to register with bluez",
-		)
-	})
+	start_tmux_accent_sync()
+	start_wallpaper_theme()
+	start_hyprland_appearance_sync()
 }

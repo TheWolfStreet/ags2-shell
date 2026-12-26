@@ -145,23 +145,23 @@ export function substitute_icon_name(
 	return name || fallback
 }
 
-export function get_brightness_icon(
-	percent: number,
-	type: "screen" | "keyboard" = "screen",
+export function brightness_icon(
+	level: number,
+	kind: "screen" | "keyboard" = "screen",
 ): string {
-	if (type === "keyboard") {
+	if (kind === "keyboard") {
 		const icons = icon_list.brightness.keyboard
-		if (percent === 0) return icons.off
-		if (percent < 0.4) return icons.low
-		if (percent < 0.8) return icons.medium
+		if (level === 0) return icons.off
+		if (level < 0.4) return icons.low
+		if (level < 0.8) return icons.medium
 		return icons.high
 	}
 
 	const icons = icon_list.brightness.screen
-	if (percent === 0) return icons.off
-	if (percent < 0.25) return icons.low
-	if (percent < 0.5) return icons.medium
-	if (percent < 0.75) return icons.high
+	if (level === 0) return icons.off
+	if (level < 0.25) return icons.low
+	if (level < 0.5) return icons.medium
+	if (level < 0.75) return icons.high
 	return icons.full
 }
 

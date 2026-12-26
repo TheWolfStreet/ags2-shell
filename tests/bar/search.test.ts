@@ -1,9 +1,21 @@
-import { test } from "node:test"
+import test from "node:test"
 import assert from "node:assert/strict"
-import {
-	rank_apps,
-	display_apps,
-} from "../../widget/Bar/components/Launcher/search.ts"
+
+import { load_module } from "../load_module.ts"
+
+const search = await load_module("widget/Bar/components/Launcher/search.ts")
+
+function rank_apps<T>(
+	index: Array<{ app: T; name: string }>,
+	query: string,
+	limit: number,
+): T[] {
+	return Array.from(search.rank_apps(index, query, limit) as Iterable<T>)
+}
+
+function display_apps<T>(apps: T[], bottom: boolean): T[] {
+	return Array.from(search.display_apps(apps, bottom) as Iterable<T>)
+}
 
 test("query changes reorder existing results and preserve distinct desktop entries", () => {
 	const index = [
@@ -43,6 +55,7 @@ test("zero preserves the legacy nine-result fallback and explicit counts are hon
 	assert.deepEqual(rank_apps(index, "app", 0), ["one", "two"])
 	assert.deepEqual(rank_apps(index, "app", 1), ["one"])
 	assert.deepEqual(rank_apps(index, "  ", 9), [])
+
 	const catalog = Array.from({ length: 20 }, (_value, index) => ({
 		app: index,
 		name: `app ${String(index).padStart(2, "0")}`,

@@ -1,15 +1,9 @@
+@use "../../style/base" as *;
+
+window.desktop-launcher-creator,
 .icon-picker {
-	padding: var(--padding);
-
-	> *:not(:last-child) {
-		margin-bottom: var(--spacing);
-	}
-
 	entry.selector-search > image {
-		all: unset;
-		color: color-mix(in srgb, var(--fg) 60%, transparent);
-		-gtk-icon-size: var(--icon-size);
-		margin-right: calc(var(--spacing) / 2);
+		@include entry-icon;
 	}
 
 	.selector-results-surface {
@@ -17,6 +11,10 @@
 		border: var(--border);
 		border-radius: var(--radius);
 	}
+}
+
+.icon-picker {
+	@include selector-content;
 
 	gridview.icon-grid {
 		padding: calc(var(--padding) / 2);
@@ -36,13 +34,13 @@
 	.icon-option {
 		padding: calc(var(--padding) * 0.75);
 		min-width: calc(74px * var(--scale, 1));
-	}
 
-	.icon-option > *:not(:last-child) {
-		margin-bottom: calc(var(--spacing) / 2);
-	}
+		> *:not(:last-child) {
+			margin-bottom: calc(var(--spacing) / 2);
+		}
 
-	.icon-option label {
-		font-size: 0.8em;
+		label {
+			font-size: 0.8em;
+		}
 	}
 }

@@ -1,27 +1,23 @@
 import assert from "node:assert/strict"
-import test, { mock } from "node:test"
+import test, { type TestContext } from "node:test"
+
 import * as icons from "../../lib/icons.ts"
 import { load_module } from "../load_module.ts"
 import {
-	accessor,
-	create_binding,
-	render_for,
 	capture_idle,
-	run_idles,
-	run_cleanups,
+	create_jsx,
+	emitter,
 	type fake_idle,
-	create_state,
-	jsx_runtime,
+	gnim,
+	mount,
 	nodes,
-	read,
+	run_idles,
 	tick,
 } from "../helpers.ts"
 
-test.afterEach(() => mock.restoreAll())
-
-function capture_warnings() {
+function capture_warnings(t: TestContext) {
 	const warnings: unknown[][] = []
-	mock.method(console, "warn", (...args) => warnings.push(args))
+	t.mock.method(console, "warn", (...args) => warnings.push(args))
 	return warnings
 }
 
@@ -40,35 +36,43 @@ async function tray_fixture({
 	bridged = false,
 	icon_name = "",
 	themed = [] as string[],
+	move = async (_message: string) => ({ ok: true, value: undefined }),
 } = {}) {
 	const calls: any[][] = []
-	const theme_handlers: (() => void)[] = []
 	const theme_icons = new Set(themed)
 	const popups: boolean[] = []
+	const parents: object[] = []
 	const builds: boolean[] = []
 	const commands: string[] = []
-	const cleanups: (() => void)[] = []
 	let is_menu_reads = 0
-	const item = {
-		title: "Example",
-		gicon: "icon",
-		iconName: icon_name,
-		tooltipText: "Example",
-		menuModel: has_menu ? {} : null,
-		menuPath: menu_path,
-		get_item_id: () => item_id,
-		get_is_menu: () => {
-			is_menu_reads++
-			return false
+
+	const item = emitter({
+		fields: {
+			title: "Example",
+			gicon: "icon",
+			iconName: icon_name,
+			tooltipText: "Example",
+			menuModel: has_menu ? {} : null,
+			menuPath: menu_path,
+			get_item_id: () => item_id,
+			get_is_menu: () => {
+				is_menu_reads++
+				return false
+			},
 		},
-	}
+	})
+	const theme = emitter({
+		fields: { has_icon: (name: string) => theme_icons.has(name) },
+	})
+	const tray = emitter({ fields: { items: [item] } })
+
 	const imports = {
 		ags: {
-			createBinding: create_binding,
-			createComputed: accessor,
-			createState: create_state,
-			For: render_for,
-			onCleanup: (fn) => cleanups.push(fn),
+			createBinding: gnim.createBinding,
+			createComputed: gnim.createComputed,
+			createState: gnim.createState,
+			For: gnim.For,
+			onCleanup: gnim.onCleanup,
 		},
 		"ags/gtk4": {
 			Gdk: {
@@ -85,17 +89,12 @@ async function tray_fixture({
 				Align: { CENTER: 1 },
 				GestureClick: "gesture-click",
 				IconTheme: {
-					get_for_display: () => ({
-						has_icon: (name: string) => theme_icons.has(name),
-						connect: (_signal: string, handler: () => void) =>
-							theme_handlers.push(handler),
-						disconnect() {},
-					}),
+					get_for_display: () => theme,
 				},
 			},
 		},
-		"ags/gtk4/jsx-runtime": jsx_runtime,
-		"gi://AstalTray": { default: { get_default: () => ({ items: [item] }) } },
+		"ags/gtk4/jsx-runtime": create_jsx(),
+		"gi://AstalTray": { default: { get_default: () => tray } },
 		"gi://Gio": {
 			default: {
 				DBus: {
@@ -107,6 +106,7 @@ async function tray_fixture({
 								return
 							}
 							if (call_error) throw call_error
+
 							calls.push(args)
 						},
 					},
@@ -137,6 +137,7 @@ async function tray_fixture({
 				Variant: class {
 					type: unknown
 					value: unknown
+
 					constructor(type, value) {
 						this.type = type
 						this.value = value
@@ -145,37 +146,44 @@ async function tray_fixture({
 			},
 		},
 		"$shell/options": {
+			bar_on_top: (position: string) => position === "top-center",
 			default: {
 				bar: {
 					systray: { ignore: () => [] },
-					position: { peek: () => "bottom-center" },
+					position: gnim.createState("bottom-center")[0],
 				},
-				theme: { spacing: { peek: () => 6 } },
-				scale: { peek: () => 100 },
+				theme: { spacing: gnim.createState(6)[0] },
+				scale: gnim.createState(100)[0],
 			},
 		},
-		"widget/shared/PopupWindow": { bar_thickness: { peek: () => 40 } },
+		"widget/shared/PopupWindow": { bar_thickness: gnim.createState(40)[0] },
 		"$lib/hyprland": {
 			hyprland: {
 				get_cursor_position: () => ({ x: 640, y: 1050 }),
 			},
 			hyprland_command: async (message: string) => {
 				commands.push(message)
-				return { ok: true, value: undefined }
+				return move(message)
 			},
 		},
 		"./tray_menu": {
 			create_tray_menu_popover: () => ({
-				popover: { set_parent() {}, popup: () => popups.push(true) },
+				popover: {
+					set_parent(parent) {
+						parents.push(parent)
+					},
+					popup: () => popups.push(true),
+				},
 				ensure_built: () => builds.push(true),
 			}),
 		},
 	}
+
 	const { SystemTray } = await load_module(
 		"widget/Bar/components/Buttons/SystemTray.tsx",
 		imports,
 	)
-	const root = SystemTray()
+	const { tree: root, dispose } = mount(() => SystemTray())
 	const [button] = nodes(root, "button")
 	const gesture = button.children.find(
 		(child) => child.type === "gesture-click",
@@ -186,17 +194,19 @@ async function tray_fixture({
 		gesture,
 		calls,
 		popups,
+		parents,
 		builds,
 		commands,
-		cleanups,
+		dispose,
 		is_menu_reads: () => is_menu_reads,
 		complete: (index, connection: object = { call_finish() {} }) =>
 			calls[index][9](connection, {}),
-		icon: () => read(nodes(button, "image")[0].props.gicon),
+		icon: () => nodes(button, "image")[0].gicon,
+		theme_handlers: () => theme.listeners.size,
 		change_theme: (names: string[]) => {
 			theme_icons.clear()
 			for (const name of names) theme_icons.add(name)
-			for (const handler of theme_handlers) handler()
+			theme.emit("changed")
 		},
 	}
 }
@@ -207,10 +217,19 @@ test("tray icons use the icon theme's version of their name and fall back to the
 		themed: ["steam_tray_mono"],
 	})
 	assert.equal(fixture.icon(), "themed:steam_tray_mono")
+	assert.equal(fixture.parents[0], fixture.button)
+	assert.equal(fixture.theme_handlers(), 1)
+
 	fixture.change_theme([])
 	assert.equal(fixture.icon(), "icon")
+
 	fixture.change_theme(["steam_tray_mono"])
 	assert.equal(fixture.icon(), "themed:steam_tray_mono")
+	fixture.dispose()
+	assert.equal(fixture.theme_handlers(), 0)
+	fixture.change_theme([])
+	assert.equal(fixture.icon(), "themed:steam_tray_mono")
+
 	const unnamed = await tray_fixture({ themed: ["steam_tray_mono"] })
 	assert.equal(unnamed.icon(), "icon")
 })
@@ -218,6 +237,7 @@ test("tray icons use the icon theme's version of their name and fall back to the
 test("tray left and right click open the menu without activation", async () => {
 	const fixture = await tray_fixture()
 	assert.equal(fixture.gesture.props.button, 3)
+
 	fixture.button.props.onClicked()
 	fixture.gesture.props.onPressed({ get_widget: () => tray_icon })
 	assert.equal(fixture.calls.length, 1)
@@ -228,9 +248,11 @@ test("tray left and right click open the menu without activation", async () => {
 	assert.equal(fixture.calls[0][4].type, "(i)")
 	assert.deepEqual(fixture.calls[0][4].value, [0])
 	assert.equal(fixture.calls[0][7], 1000)
+
 	fixture.complete(0)
 	assert.equal(fixture.builds.length, 1)
 	assert.equal(fixture.popups.length, 1)
+
 	fixture.gesture.props.onPressed({ get_widget: () => tray_icon })
 	fixture.complete(1)
 	assert.deepEqual(
@@ -272,6 +294,7 @@ test("tray items without a menu are activated and asked for their own context me
 			],
 		],
 	)
+
 	fixture.complete(0)
 	await tick()
 	assert.deepEqual(fixture.commands, [])
@@ -280,25 +303,43 @@ test("tray items without a menu are activated and asked for their own context me
 })
 
 test("a bridged XEmbed icon moves the bridge to the click point before forwarding the click", async () => {
-	const fixture = await tray_fixture({ has_menu: false, bridged: true })
+	let release_move: () => void = () => {}
+	const fixture = await tray_fixture({
+		has_menu: false,
+		bridged: true,
+		move: async () => {
+			await new Promise<void>((resolve) => {
+				release_move = resolve
+			})
+			return { ok: true, value: undefined }
+		},
+	})
 	fixture.gesture.props.onPressed({ get_widget: () => tray_icon })
 	await tick()
 	assert.deepEqual(fixture.commands, [
 		'dispatch hl.dsp.window.move({ x = 640, y = 1032, window = "class:^(xembedsniproxy)$" })',
 	])
+	assert.equal(fixture.calls.length, 0)
+	release_move()
+	await tick()
 	assert.equal(fixture.calls[0][3], "ContextMenu")
 	assert.deepEqual(fixture.calls[0][4].value, [640, 1032])
+
 	fixture.complete(0)
 	await tick()
 	assert.equal(fixture.commands.length, 1)
+
 	fixture.button.props.onClicked(tray_icon)
+	await tick()
+	assert.equal(fixture.calls.length, 1)
+	release_move()
 	await tick()
 	assert.equal(fixture.calls[1][3], "Activate")
 	assert.deepEqual(fixture.calls[1][4].value, [640, 1032])
 })
 
-test("a failing ContextMenu call warns", async () => {
-	const warnings = capture_warnings()
+test("a failing ContextMenu call warns", async (t) => {
+	const warnings = capture_warnings(t)
 	const failure = new Error("bus gone")
 	const fixture = await tray_fixture({ has_menu: false, call_error: failure })
 	fixture.gesture.props.onPressed({ get_widget: () => tray_icon })
@@ -310,20 +351,21 @@ for (const [name, options] of [
 	["menu path", { menu_path: null }],
 	["bus separator", { item_id: "org.example.Tray" }],
 ] as const)
-	test(`tray item without a ${name} warns and still opens the menu`, async () => {
-		const warnings = capture_warnings()
+	test(`tray item without a ${name} warns and still opens the menu`, async (t) => {
+		const warnings = capture_warnings(t)
 		const fixture = await tray_fixture(options)
 		fixture.button.props.onClicked()
 		assert.equal(fixture.calls.length, 0)
 		assert.deepEqual(warnings, [["tray: Invalid menu address"]])
 		assert.equal(fixture.builds.length, 1)
 		assert.equal(fixture.popups.length, 1)
+
 		fixture.button.props.onClicked()
 		assert.equal(fixture.popups.length, 2)
 	})
 
-test("a failing AboutToShow call warns and still opens the menu", async () => {
-	const warnings = capture_warnings()
+test("a failing AboutToShow call warns and still opens the menu", async (t) => {
+	const warnings = capture_warnings(t)
 	const failure = new Error("bus gone")
 	const fixture = await tray_fixture({ call_error: failure })
 	fixture.button.props.onClicked()
@@ -333,12 +375,13 @@ test("a failing AboutToShow call warns and still opens the menu", async () => {
 	assert.equal(fixture.popups.length, 2)
 })
 
-test("a failing AboutToShow reply warns and still opens the menu", async () => {
-	const warnings = capture_warnings()
+test("a failing AboutToShow reply warns and still opens the menu", async (t) => {
+	const warnings = capture_warnings(t)
 	const failure = new Error("no reply")
 	const fixture = await tray_fixture()
 	fixture.button.props.onClicked()
 	assert.equal(fixture.popups.length, 0)
+
 	fixture.complete(0, {
 		call_finish() {
 			throw failure
@@ -356,6 +399,7 @@ test("a menu removed while AboutToShow is pending is not opened", async () => {
 	fixture.complete(0)
 	assert.equal(fixture.builds.length, 0)
 	assert.equal(fixture.popups.length, 0)
+
 	fixture.item.menuModel = {}
 	fixture.button.props.onClicked()
 	assert.equal(fixture.calls.length, 2)
@@ -364,7 +408,7 @@ test("a menu removed while AboutToShow is pending is not opened", async () => {
 test("a tray item cleaned up while AboutToShow is pending stays closed", async () => {
 	const fixture = await tray_fixture()
 	fixture.button.props.onClicked()
-	for (const cleanup of fixture.cleanups) cleanup()
+	fixture.dispose()
 	fixture.complete(0)
 	assert.equal(fixture.builds.length, 0)
 	assert.equal(fixture.popups.length, 0)
@@ -373,6 +417,7 @@ test("a tray item cleaned up while AboutToShow is pending stays closed", async (
 test("a hidden tray item does not request its menu", async () => {
 	const fixture = await tray_fixture()
 	fixture.item.gicon = ""
+	fixture.item.emit("notify::gicon")
 	fixture.button.props.onClicked()
 	assert.equal(fixture.calls.length, 0)
 })
@@ -385,31 +430,53 @@ class fake_widget {
 	child: fake_widget | null = null
 	sensitive = true
 	handlers = new Map<string, () => void>()
+
 	constructor(kind: string, props: Record<string, any> = {}) {
 		this.kind = kind
 		this.props = props
 	}
+
 	add_css_class(name: string) {
 		this.classes.push(name)
 	}
+
+	parent: fake_widget | null = null
+
+	get_next_sibling() {
+		const children = this.parent?.children ?? []
+		return children[children.indexOf(this) + 1] ?? null
+	}
+
+	insert_child_after(child, previous) {
+		child.parent = this
+		this.children.splice(this.children.indexOf(previous) + 1, 0, child)
+	}
+
 	append(child: fake_widget) {
+		child.parent = this
 		this.children.push(child)
 	}
+
 	get_last_child() {
 		return this.children.at(-1) ?? null
 	}
+
 	set_child(child: fake_widget) {
 		this.child = child
 	}
+
 	set_sensitive(value: boolean) {
 		this.sensitive = value
 	}
+
 	connect(signal: string, handler: () => void) {
 		this.handlers.set(signal, handler)
 	}
+
 	click() {
 		this.handlers.get("clicked")?.()
 	}
+
 	labels(): string[] {
 		const own = this.kind === "label" ? [this.props.label] : []
 		const nested = [...this.children, ...(this.child ? [this.child] : [])]
@@ -428,18 +495,22 @@ function widget_class(kind: string) {
 class signal_source {
 	handlers = new Map<number, [string, () => void]>()
 	next_id = 1
+
 	connect(signal: string, handler: () => void) {
 		const id = this.next_id++
 		this.handlers.set(id, [signal, handler])
 		return id
 	}
+
 	disconnect(id: number) {
 		this.handlers.delete(id)
 	}
+
 	emit(signal: string) {
 		for (const [name, handler] of [...this.handlers.values()])
 			if (name === signal) handler()
 	}
+
 	connected(signal?: string) {
 		return [...this.handlers.values()].filter(
 			([name]) => signal === undefined || name === signal,
@@ -457,18 +528,20 @@ type menu_entry = {
 
 class fake_menu extends signal_source {
 	entries: menu_entry[]
+
 	constructor(entries: menu_entry[] = []) {
 		super()
 		this.entries = entries
 	}
+
 	get_n_items() {
 		return this.entries.length
 	}
-	link_reads = 0
+
 	get_item_link(index: number, link: string) {
-		this.link_reads++
 		return this.entries[index][link] ?? null
 	}
+
 	get_item_attribute_value(index: number, attribute: string) {
 		const value = this.entries[index][attribute]
 		if (value === undefined) return null
@@ -491,26 +564,31 @@ function state(type: string, value: unknown) {
 class fake_group extends signal_source {
 	actions: Record<string, { enabled: boolean; state?: unknown }>
 	activated: [string, unknown][] = []
+
 	constructor(actions: fake_group["actions"]) {
 		super()
 		this.actions = actions
 	}
+
 	has_action(name: string) {
 		return name in this.actions
 	}
+
 	get_action_enabled(name: string) {
 		return this.actions[name].enabled
 	}
+
 	get_action_state(name: string) {
 		return this.actions[name].state ?? null
 	}
+
 	activate_action(name: string, target: unknown) {
 		this.activated.push([name, target])
 	}
 }
 
 type fake_popover = {
-	position: number
+	position: string
 	parent: fake_widget | null
 	mapped: boolean
 	events: string[]
@@ -523,13 +601,13 @@ async function menu_fixture({
 } = {}) {
 	const popovers: fake_popover[] = []
 	const idles: fake_idle[] = []
-	const cleanups: (() => void)[] = []
 	const item = Object.assign(new signal_source(), {
 		menuModel: model,
 		actionGroup: group,
 	})
+
 	const imports = {
-		ags: { onCleanup: (fn) => cleanups.push(fn) },
+		ags: { onCleanup: gnim.onCleanup },
 		"ags/gtk4": {
 			Gtk: {
 				Orientation: { VERTICAL: "vertical", HORIZONTAL: "horizontal" },
@@ -547,19 +625,16 @@ async function menu_fixture({
 		},
 		"gi://GLib": { default: { VariantType: { new: (type) => type } } },
 		"widget/shared/animated_popover": {
-			create_animated_popover: (position) => {
+			create_animated_popover: ({ position }: { position?: string } = {}) => {
 				const revealer = new fake_widget("revealer")
 				const popover = {
-					position,
+					position: position ?? "bottom",
 					parent: null as fake_widget | null,
 					mapped: false,
 					events: [] as string[],
 					revealer,
 					set_parent(parent) {
 						this.parent = parent
-					},
-					unparent() {
-						this.events.push("unparent")
 					},
 					popup() {
 						this.events.push("popup")
@@ -571,24 +646,26 @@ async function menu_fixture({
 						return this.mapped
 					},
 				}
+
 				popovers.push(popover)
+				if (position === undefined) popover.events.push("follow")
 				return {
 					popover,
 					revealer,
-					dispose: () => popover.events.push("dispose"),
+					dispose: () => {
+						if (position === undefined) popover.events.push("unfollow")
+						popover.events.push("dispose", "unparent")
+					},
 				}
-			},
-			follow_bar_position: (popover) => {
-				popover.events.push("follow")
-				return () => popover.events.push("unfollow")
 			},
 		},
 	}
+
 	const { create_tray_menu_popover } = await load_module(
 		"widget/Bar/components/Buttons/tray_menu.tsx",
 		imports,
 	)
-	const created = create_tray_menu_popover(item)
+	const { tree: created, dispose } = mount(() => create_tray_menu_popover(item))
 	const root = popovers[0]
 	return {
 		...created,
@@ -598,7 +675,7 @@ async function menu_fixture({
 		idles,
 		menu: () => root.revealer.child as fake_widget,
 		run_idles: () => run_idles(idles),
-		cleanup: () => run_cleanups(cleanups),
+		cleanup: dispose,
 	}
 }
 
@@ -610,6 +687,7 @@ test("tray menu items mirror labels, sensitivity and check state", async () => {
 		mode: { enabled: true, state: state("s", "a") },
 		disabled: { enabled: false },
 	})
+
 	const model = new fake_menu([
 		{ label: "_Open", action: "app.open" },
 		{ label: "Toggle", action: "app.toggle" },
@@ -622,8 +700,10 @@ test("tray menu items mirror labels, sensitivity and check state", async () => {
 		{ label: "Bare", action: "bare" },
 		{},
 	])
+
 	const fixture = await menu_fixture({ model, group })
 	assert.equal(fixture.root.position, "bottom")
+
 	fixture.ensure_built()
 	const menu = fixture.menu()
 	assert.deepEqual(menu.classes, ["tray-menu"])
@@ -640,6 +720,7 @@ test("tray menu items mirror labels, sensitivity and check state", async () => {
 		"Bare",
 		"",
 	])
+
 	const buttons = menu.children
 	assert.deepEqual(
 		buttons.map((button) => button.sensitive),
@@ -651,6 +732,7 @@ test("tray menu items mirror labels, sensitivity and check state", async () => {
 		),
 		[false, true, false, true, false, false, false, false, false, false],
 	)
+
 	const check = buttons[1].child!.children[0]
 	assert.equal(check.props.iconName, icons.default.ui.tick)
 	assert.deepEqual(check.classes, ["check"])
@@ -677,6 +759,7 @@ test("tray menu items activate their action and close the menu", async () => {
 	known.click()
 	assert.deepEqual(group.activated, [["mode", "b"]])
 	assert.deepEqual(fixture.root.events, ["follow", "popdown"])
+
 	missing.click()
 	assert.deepEqual(group.activated, [["mode", "b"]])
 	assert.deepEqual(fixture.root.events, ["follow", "popdown", "popdown"])
@@ -704,7 +787,7 @@ test("tray menu sections are separated only after existing items", async () => {
 	fixture.ensure_built()
 	assert.deepEqual(
 		fixture.menu().children.map((child) => child.labels()[0] ?? child.kind),
-		["A", "B", "separator", "C", "D", "separator", "separator", "E"],
+		["A", "B", "separator", "C", "D", "separator", "E"],
 	)
 })
 
@@ -723,13 +806,16 @@ test("tray submenus open their own popover and close the whole menu", async () =
 	const [label, arrow] = button.child!.children
 	assert.equal(label.props.label, "More")
 	assert.equal(arrow.props.iconName, icons.default.ui.next)
+
 	const submenu = fixture.popovers[1]
 	assert.equal(submenu.position, "right")
 	assert.equal(submenu.parent, button)
+
 	button.click()
 	assert.deepEqual(submenu.events, ["popup"])
 	const inner = submenu.revealer.child!
 	assert.deepEqual(inner.classes, ["tray-menu"])
+
 	inner.children[0].click()
 	assert.deepEqual(group.activated, [["inner", null]])
 	assert.deepEqual(submenu.events, ["popup", "popdown"])
@@ -768,11 +854,23 @@ test("tray menu watches linked models within the same limits", async () => {
 		deep = new fake_menu([{ submenu: deep }])
 		chain.unshift(deep)
 	}
-	await menu_fixture({ model: deep })
+	const nested = await menu_fixture({ model: deep })
+	assert.deepEqual(
+		chain.map((model) => model.connected()),
+		chain.map(() => 0),
+	)
+
+	nested.ensure_built()
 	assert.deepEqual(
 		chain.map((model) => model.connected("items-changed")),
 		chain.map((_model, depth) => (depth <= 16 ? 1 : 0)),
 	)
+	nested.root.mapped = true
+	chain[17].emit("items-changed")
+	assert.equal(nested.idles.length, 0)
+	chain[16].emit("items-changed")
+	assert.equal(nested.idles.length, 1)
+	nested.run_idles()
 
 	const sections = Array.from(
 		{ length: 3 },
@@ -782,19 +880,27 @@ test("tray menu watches linked models within the same limits", async () => {
 			),
 	)
 	const wide = new fake_menu(sections.map((section) => ({ section })))
-	await menu_fixture({ model: wide })
-	const watched = sections.flatMap((section) =>
-		section.entries.map((entry) => entry.section!.connected()),
-	)
-	assert.equal(watched.filter(Boolean).length, 150 + 47)
-	assert.equal(sections[1].link_reads, 48 * 2)
+	const budget = await menu_fixture({ model: wide })
+
+	budget.ensure_built()
+	assert.equal(sections[0].entries[149].section!.connected("items-changed"), 1)
+	assert.equal(sections[1].entries[46].section!.connected("items-changed"), 1)
+	assert.equal(sections[1].entries[47].section!.connected(), 0)
 	assert.equal(sections[2].connected(), 0)
+	budget.root.mapped = true
+	sections[1].entries[47].section!.emit("items-changed")
+	sections[2].emit("items-changed")
+	assert.equal(budget.idles.length, 0)
+	sections[1].entries[46].section!.emit("items-changed")
+	assert.equal(budget.idles.length, 1)
+	budget.run_idles()
 })
 
 test("tray menu builds lazily and rebuilds only after changes", async () => {
 	const model = new fake_menu([{ label: "A" }])
 	const fixture = await menu_fixture({ model })
 	assert.equal(fixture.root.revealer.child, null)
+
 	fixture.ensure_built()
 	const first = fixture.menu()
 	fixture.ensure_built()
@@ -804,6 +910,7 @@ test("tray menu builds lazily and rebuilds only after changes", async () => {
 	model.emit("items-changed")
 	assert.equal(fixture.idles.length, 0)
 	assert.equal(fixture.menu(), first)
+
 	fixture.ensure_built()
 	assert.deepEqual(fixture.menu().labels(), ["A", "B"])
 	assert.equal(model.connected("items-changed"), 1)
@@ -818,6 +925,7 @@ test("tray menu changes while open rebuild once on idle", async () => {
 	model.emit("items-changed")
 	model.emit("items-changed")
 	assert.equal(fixture.idles.length, 1)
+
 	fixture.run_idles()
 	assert.deepEqual(fixture.menu().labels(), ["A", "B"])
 
@@ -842,19 +950,47 @@ test("tray menu action signals and item swaps mark the menu dirty", async () => 
 		signals.map((signal) => first.connected(signal)),
 		[1, 1, 1, 1],
 	)
+
 	fixture.ensure_built()
-	for (const signal of signals) {
-		const built = fixture.menu()
-		first.emit(signal)
-		fixture.ensure_built()
-		assert.notEqual(fixture.menu(), built, signal)
-	}
+	assert.equal(fixture.menu().children[0].sensitive, false)
+	first.actions.open.enabled = true
+	first.emit("action-enabled-changed")
+	fixture.ensure_built()
+	assert.equal(fixture.menu().children[0].sensitive, true)
+	delete first.actions.open
+	first.emit("action-removed")
+	fixture.ensure_built()
+	assert.equal(fixture.menu().children[0].sensitive, false)
+	first.actions.open = { enabled: true, state: state("b", true) }
+	first.emit("action-added")
+	fixture.ensure_built()
+	assert.equal(fixture.menu().children[0].sensitive, true)
+	assert.equal(fixture.menu().children[0].child!.children[0].kind, "image")
+	fixture.menu().children[0].click()
+	assert.deepEqual(first.activated, [["open", null]])
+	first.actions.open.enabled = false
+	first.emit("action-enabled-changed")
+	fixture.ensure_built()
+	assert.equal(fixture.menu().children[0].sensitive, false)
+	first.actions.open.state = state("b", false)
+	first.emit("action-state-changed")
+	fixture.ensure_built()
+	assert.equal(fixture.menu().children[0].child!.children[0].kind, "label")
+	first.actions.open.enabled = true
+	first.emit("action-enabled-changed")
+	fixture.ensure_built()
+	assert.equal(fixture.menu().children[0].sensitive, true)
 
 	const second = new fake_group({ open: { enabled: true } })
 	fixture.item.actionGroup = second
 	fixture.item.emit("notify::action-group")
 	assert.equal(first.connected(), 0)
 	assert.equal(second.connected(), 4)
+
+	fixture.ensure_built()
+	assert.equal(fixture.menu().children[0].sensitive, true)
+	first.actions.open.enabled = false
+	first.emit("action-enabled-changed")
 	fixture.ensure_built()
 	assert.equal(fixture.menu().children[0].sensitive, true)
 
@@ -862,8 +998,10 @@ test("tray menu action signals and item swaps mark the menu dirty", async () => 
 	fixture.item.menuModel = replacement
 	fixture.item.emit("notify::menu-model")
 	assert.equal(model.connected(), 0)
-	assert.equal(replacement.connected(), 1)
+	assert.equal(replacement.connected(), 0)
+
 	fixture.ensure_built()
+	assert.equal(replacement.connected(), 1)
 	assert.deepEqual(fixture.menu().labels(), ["New"])
 
 	fixture.item.menuModel = null
@@ -880,11 +1018,13 @@ test("tray menu cleanup releases every connection and popover", async () => {
 	const fixture = await menu_fixture({ model, group })
 	fixture.ensure_built()
 	fixture.root.mapped = true
+
 	model.emit("items-changed")
 	const pending = fixture.idles[0]
 	fixture.ensure_built()
 	const old_submenu = fixture.popovers[1]
 	assert.deepEqual(old_submenu.events, ["dispose", "unparent"])
+
 	fixture.cleanup()
 	assert.equal(pending.cancelled, true)
 	assert.equal(fixture.item.connected(), 0)

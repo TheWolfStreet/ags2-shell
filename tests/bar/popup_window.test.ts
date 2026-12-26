@@ -1,20 +1,20 @@
 import assert from "node:assert/strict"
-import test from "node:test"
-import { load_module } from "../load_module.ts"
+import test, { type TestContext } from "node:test"
+
 import {
-	accessor,
-	create_state,
-	nodes,
+	create_jsx,
+	gnim,
 	gobject_registration,
+	mount,
+	nodes,
+	revealer_transitions,
 } from "../helpers.ts"
+import { load_module } from "../load_module.ts"
 
 function fake_revealer(log: string[], mapped = true) {
-	const child = { set_opacity: (value) => log.push(`child:${value}`) }
 	let reveal = false
 	let revealed = false
 	return {
-		set_opacity: (value) => log.push(`opacity:${value}`),
-		get_child: () => child,
 		set_reveal_child: (value) => {
 			reveal = value
 			log.push(`reveal:${value}`)
@@ -34,60 +34,88 @@ function fake_revealer(log: string[], mapped = true) {
 	}
 }
 
-const ui = await load_module("lib/ui.ts", {
+const ui = await load_module("lib/gtk.ts", {
 	ags: {},
 	"ags/gtk4": { Gtk: {} },
 	"gi://Pango": { default: {} },
 })
 
-async function popup_fixture() {
+async function popup_fixture(t: TestContext) {
 	const log: string[] = []
-	const cleanups: (() => void)[] = []
-	const mounts: (() => void)[] = []
+	const roots: { dispose: () => void }[] = []
+	t.after(() => {
+		for (const root of roots) root.dispose()
+	})
+	let revealer_mapped = true
+	let probe_before_mount = false
+	let closed_before_mount = false
+	let click_before_mount: any
+
 	class Window {
+		static $gtype = "window"
 		visible = false
 		props: Record<string, any> = {}
+
 		show() {
 			log.push("show")
 			if (!this.visible) this.vfunc_show()
 		}
+
 		hide() {
 			log.push("hide")
 			if (this.visible) this.vfunc_hide()
 		}
+
 		vfunc_show() {
 			this.visible = true
 			log.push("super.show")
 		}
+
 		vfunc_hide() {
 			this.visible = false
 			log.push("super.hide")
 		}
+
 		get_visible() {
 			return this.visible
 		}
+
 		notify(name: string) {
 			log.push(`notify:${name}`)
 		}
 	}
-	const make = (type, props: Record<string, any> = {}) => {
+	const windows = new Map<string, Window>()
+
+	const jsx = create_jsx((type, props: Record<string, any>) => {
 		if (type.prototype instanceof Window) {
 			const window = new type()
-			window.props = props
 			window.visible = props.visible
-			props.$(window)
+			if (probe_before_mount) {
+				const before = log.length
+				click_before_mount.emit("pressed", 1, 50, 50)
+				closed_before_mount = log.length !== before
+			}
 			return window
 		}
-		if (typeof type === "function") return type(props)
+		if (type === "click") {
+			click_before_mount = { type, props }
+			return click_before_mount
+		}
+		if (type === "revealer")
+			return Object.assign({ type, props }, fake_revealer(log, revealer_mapped))
 		return { type, props }
-	}
-	const [bar_position, set_bar_position] = create_state("top-center")
+	})
+
+	const [bar_position, set_bar_position] = gnim.createState("top-center")
 	const module = await load_module("widget/shared/PopupWindow.tsx", {
+		"$lib/app": {
+			default: { get_window: (name: string) => windows.get(name) },
+		},
 		ags: {
-			createComputed: accessor,
-			createState: create_state,
-			onCleanup: (fn) => cleanups.push(fn),
-			onMount: (fn) => mounts.push(fn),
+			createComputed: gnim.createComputed,
+			createState: gnim.createState,
+			onCleanup: gnim.onCleanup,
+			onMount: gnim.onMount,
 		},
 		"ags/gtk4": {
 			Astal: {
@@ -100,25 +128,20 @@ async function popup_fixture() {
 			Gdk: { KEY_Escape: 27 },
 			Gtk: {
 				Align: { START: 1, END: 2, CENTER: 3 },
-				RevealerTransitionType: {
-					SLIDE_UP: 4,
-					SLIDE_DOWN: 5,
-					SLIDE_LEFT: 6,
-					SLIDE_RIGHT: 7,
-					CROSSFADE: 8,
-				},
+				RevealerTransitionType: revealer_transitions,
 				EventControllerKey: "key",
 				GestureClick: "click",
 				Revealer: "revealer",
 			},
 		},
-		"ags/gtk4/jsx-runtime": { jsx: make, jsxs: make },
+		"ags/gtk4/jsx-runtime": jsx,
 		"ags/gobject": gobject_registration,
 		"gi://Graphene": {
 			default: {
 				Point: class {
 					x: number
 					y: number
+
 					constructor({ x, y }) {
 						this.x = x
 						this.y = y
@@ -126,127 +149,202 @@ async function popup_fixture() {
 				},
 			},
 		},
-		"$lib/ui": ui,
+		"$lib/gtk": ui,
 		"$shell/options": {
+			bar_on_top: (position: string) => position === "top-center",
 			default: {
-				transition: { duration: accessor(() => 200) },
+				transition: { duration: gnim.createState(200)[0] },
 				bar: { position: bar_position },
 			},
 		},
 	})
-	function render(props: Record<string, any> = {}) {
-		const window = module.PopupWindow({ children: "content", ...props })
-		const revealer_node = nodes(window.props.children, "revealer")[0]
+
+	function render(
+		props: Record<string, any> = {},
+		mapped = true,
+		probe = false,
+	) {
+		revealer_mapped = mapped
+		probe_before_mount = probe
+		closed_before_mount = false
+		const root = mount(() =>
+			module.PopupWindow({
+				name: "popup",
+				children: "content",
+				...props,
+			}),
+		)
+		roots.push(root)
+		const window = root.tree
+		const revealer_node = nodes(window, "revealer")[0]
 		return {
+			...root,
+			closed_before_mount,
 			window,
-			props: window.props,
-			key: nodes(window.props.children, "key")[0].props,
-			click: nodes(window.props.children, "click")[0].props,
+			key: nodes(window, "key")[0],
+			click: nodes(window, "click")[0],
 			revealer_node,
-			mount(revealer = fake_revealer(log)) {
-				revealer_node.props.$(revealer)
-				for (const fn of mounts.splice(0)) fn()
-				return revealer
-			},
 		}
 	}
-	return { module, render, log, cleanups, set_bar_position }
+	return { module, render, log, set_bar_position, windows }
 }
 
-test("window classes, defaults and alignment follow name, class and layout", async () => {
-	const f = await popup_fixture()
-	const plain = f.render()
-	assert.equal(plain.props.name, "popup")
-	assert.equal(plain.props.class(), "popup-window popup")
-	assert.equal(plain.props.visible, false)
-	assert.equal(plain.props.keymode, 2)
-	assert.equal(plain.props.anchor, 15)
-	assert.equal(plain.props.exclusivity, 2)
-	assert.equal(plain.props.layer, 2)
-	assert.equal(plain.props.decorated, false)
-	assert.equal(plain.revealer_node.props.transitionType(), 8)
-	assert.equal(plain.revealer_node.props.halign(), 3)
+test("toggle window opens, hides and reverses popup collapse", async (t) => {
+	const fixture = await popup_fixture(t)
+	const popup = fixture.render({ visible: true })
+	const revealer = popup.revealer_node
+	popup.window.requested_visible = true
+	fixture.windows.set("popup", popup.window)
+	fixture.module.toggle_window(undefined)
+	fixture.module.toggle_window("missing")
+	assert.equal(popup.window.visible, true)
 
-	const named = f.render({
-		name: accessor(() => "launcher"),
-		class: accessor(() => "wide"),
+	fixture.module.toggle_window("popup")
+	assert.equal(popup.window.requested_visible, false)
+	assert.equal(popup.window.visible, true)
+	fixture.module.toggle_window("popup")
+	assert.equal(popup.window.requested_visible, true)
+	assert.equal(revealer.get_reveal_child(), true)
+
+	fixture.module.toggle_window("popup")
+	popup.revealer_node.emit("notify::child-revealed")
+	assert.equal(popup.window.visible, false)
+	fixture.module.toggle_window("popup")
+	assert.equal(popup.window.visible, true)
+})
+
+test("window class, defaults and alignment follow name and layout", async (t) => {
+	const fixture = await popup_fixture(t)
+	const plain = fixture.render()
+	assert.equal(plain.window.name, "popup")
+	assert.deepEqual(plain.window.cssClasses, ["popup-window", "popup"])
+	assert.equal(plain.window.visible, false)
+	assert.equal(plain.window.keymode, 2)
+	assert.equal(plain.window.anchor, 15)
+	assert.equal(plain.window.exclusivity, 2)
+	assert.equal(plain.window.layer, 2)
+	assert.equal(plain.window.decorated, false)
+	assert.equal(
+		plain.revealer_node.transitionType,
+		revealer_transitions.CROSSFADE,
+	)
+	assert.equal(plain.revealer_node.halign, 3)
+
+	const named = fixture.render({
+		name: "launcher",
 		layout: "top-right",
 	})
-	assert.equal(named.props.class(), "popup-window launcher wide")
-	assert.equal(named.revealer_node.props.halign(), 2)
-	assert.equal(named.revealer_node.props.valign(), 1)
-	assert.equal(named.revealer_node.props.transitionType(), 5)
+	assert.deepEqual(named.window.cssClasses, ["popup-window", "launcher"])
+	assert.equal(named.revealer_node.halign, 2)
+	assert.equal(named.revealer_node.valign, 1)
+	assert.equal(
+		named.revealer_node.transitionType,
+		revealer_transitions.SLIDE_DOWN,
+	)
 
-	const empty = f.render({ name: "", class: "x", transitionType: 6 })
-	assert.equal(empty.props.class(), "popup-window x")
-	assert.equal(empty.revealer_node.props.transitionType, 6)
+	const overridden = fixture.render({
+		name: "other",
+		transition_type: revealer_transitions.SLIDE_LEFT,
+	})
+	assert.deepEqual(overridden.window.cssClasses, ["popup-window", "other"])
+	assert.equal(
+		overridden.revealer_node.transitionType,
+		revealer_transitions.SLIDE_LEFT,
+	)
 
-	const [layout, set_layout] = create_state("bottom-left")
-	const live = f.render({ layout })
-	assert.equal(live.revealer_node.props.valign(), 2)
+	const [layout, set_layout] = gnim.createState("bottom-left")
+	const live = fixture.render({ layout })
+	assert.equal(live.revealer_node.valign, 2)
+
 	set_layout("center-left")
-	assert.equal(live.revealer_node.props.valign(), 3)
-	assert.equal(live.revealer_node.props.transitionType(), 7)
+	assert.equal(live.revealer_node.valign, 3)
+	assert.equal(
+		live.revealer_node.transitionType,
+		revealer_transitions.SLIDE_RIGHT,
+	)
+
 	set_layout("nonsense")
-	assert.equal(live.revealer_node.props.transitionType(), 8)
+	assert.equal(
+		live.revealer_node.transitionType,
+		revealer_transitions.CROSSFADE,
+	)
 })
 
-test("an accessor visibility starts from its value and drives the requested state", async () => {
-	const f = await popup_fixture()
-	const [visible, set_visible, visible_listeners] = create_state(true)
-	const popup = f.render({ visible })
-	assert.equal(popup.props.visible, true)
-	const revealer = popup.mount()
-	assert.deepEqual(f.log, ["opacity:1", "child:1", "reveal:true"])
-	f.log.length = 0
+test("popup position follows the bar edge and the popup alignment", async (t) => {
+	const fixture = await popup_fixture(t)
+	const [popup, set_popup] = gnim.createState("center-left")
+	const position = fixture.module.create_popup_position(popup)
+	assert.equal(position(), "top-left")
+
+	fixture.set_bar_position("bottom-center")
+	assert.equal(position(), "bottom-left")
+
+	set_popup("center-right")
+	assert.equal(position(), "bottom-right")
+})
+
+test("an accessor visibility starts from its value and drives the requested state", async (t) => {
+	const fixture = await popup_fixture(t)
+	const [visible, set_visible] = gnim.createState(true)
+	const popup = fixture.render({ visible })
+	assert.equal(popup.window.visible, true)
+	const revealer = popup.revealer_node
+	assert.deepEqual(fixture.log, ["reveal:true"])
+
+	fixture.log.length = 0
 	set_visible(false)
 	assert.equal(popup.window.requested_visible, false)
-	assert.deepEqual(f.log, ["hide", "reveal:false"])
-	f.log.length = 0
+	assert.deepEqual(fixture.log, ["hide", "reveal:false"])
+
+	fixture.log.length = 0
 	set_visible(true)
 	assert.equal(popup.window.requested_visible, true)
-	assert.deepEqual(f.log, ["show", "opacity:1", "child:1", "reveal:true"])
+	assert.deepEqual(fixture.log, ["show", "reveal:true"])
 	assert.equal(revealer.get_reveal_child(), true)
-	for (const cleanup of f.cleanups) cleanup()
-	assert.equal(visible_listeners.size, 0)
+
+	popup.dispose()
+	fixture.log.length = 0
+	set_visible(false)
+	assert.deepEqual(fixture.log, [])
 })
 
-test("hiding waits for the revealer and finishes once it has collapsed", async () => {
-	const f = await popup_fixture()
-	const popup = f.render({ visible: true })
-	const revealer = popup.mount()
-	f.log.length = 0
+test("hiding waits for the revealer and finishes once it has collapsed", async (t) => {
+	const fixture = await popup_fixture(t)
+	const popup = fixture.render({ visible: true })
+	const revealer = popup.revealer_node
+	fixture.log.length = 0
 	popup.window.hide()
-	assert.deepEqual(f.log, ["hide", "reveal:false"])
+	assert.deepEqual(fixture.log, ["hide", "reveal:false"])
 	assert.equal(popup.window.visible, true)
-	popup.revealer_node.props.onNotifyChildRevealed(revealer)
-	assert.deepEqual(f.log.slice(2), ["super.hide", "notify:visible"])
 
-	f.log.length = 0
+	popup.revealer_node.emit("notify::child-revealed")
+	assert.deepEqual(fixture.log.slice(2), ["super.hide", "notify:visible"])
+
+	fixture.log.length = 0
 	popup.window.visible = true
 	popup.window.requested_visible = true
-	popup.revealer_node.props.onNotifyChildRevealed(revealer)
+	popup.revealer_node.emit("notify::child-revealed")
 	revealer.set_reveal_child(true)
 	popup.window.requested_visible = false
-	popup.revealer_node.props.onNotifyChildRevealed(revealer)
+	popup.revealer_node.emit("notify::child-revealed")
 	revealer.set_reveal_child(false)
 	revealer.set_child_revealed(true)
-	popup.revealer_node.props.onNotifyChildRevealed(revealer)
-	assert.deepEqual(f.log, ["reveal:true", "reveal:false"])
+	popup.revealer_node.emit("notify::child-revealed")
+	assert.deepEqual(fixture.log, ["reveal:true", "reveal:false"])
 })
 
-test("hiding an unmapped or missing revealer completes at once", async () => {
-	const f = await popup_fixture()
-	const bare = f.render({ visible: true })
-	f.log.length = 0
+test("hiding an unmapped or missing revealer completes at once", async (t) => {
+	const fixture = await popup_fixture(t)
+	const bare = fixture.render({ visible: true })
+	bare.window.revealer = undefined
+	fixture.log.length = 0
 	bare.window.hide()
-	assert.deepEqual(f.log, ["hide", "super.hide", "notify:visible"])
+	assert.deepEqual(fixture.log, ["hide", "super.hide", "notify:visible"])
 
-	const unmapped = f.render({ visible: true })
-	unmapped.mount(fake_revealer(f.log, false))
-	f.log.length = 0
+	const unmapped = fixture.render({ visible: true }, false)
+	fixture.log.length = 0
 	unmapped.window.hide()
-	assert.deepEqual(f.log, [
+	assert.deepEqual(fixture.log, [
 		"hide",
 		"reveal:false",
 		"super.hide",
@@ -254,84 +352,92 @@ test("hiding an unmapped or missing revealer completes at once", async () => {
 	])
 })
 
-test("a hidden window mounts without revealing and reveals when shown", async () => {
-	const f = await popup_fixture()
-	const popup = f.render()
-	popup.mount()
-	assert.deepEqual(f.log, [])
+test("a hidden window mounts without revealing and reveals when shown", async (t) => {
+	const fixture = await popup_fixture(t)
+	const popup = fixture.render()
+	assert.deepEqual(fixture.log, [])
 	popup.window.show()
 	assert.equal(popup.window.requested_visible, true)
-	assert.deepEqual(f.log, [
-		"show",
-		"super.show",
-		"opacity:1",
-		"child:1",
-		"reveal:true",
-	])
+	assert.deepEqual(fixture.log, ["show", "super.show", "reveal:true"])
 })
 
-test("escape and outside clicks close only when closing is handled", async () => {
-	const f = await popup_fixture()
+test("escape and outside clicks close only when closing is handled", async (t) => {
+	const fixture = await popup_fixture(t)
 	const keys: unknown[][] = []
-	const popup = f.render({
+	const popup = fixture.render({
 		visible: true,
-		onKey: (...args) => keys.push(args),
+		on_key: (...args) => keys.push(args),
 	})
-	popup.mount()
-	f.log.length = 0
-	popup.click.onPressed(null, 1, 15, 15)
-	assert.deepEqual(f.log, [])
-	popup.click.onPressed(null, 1, 50, 15)
-	assert.deepEqual(f.log, ["hide", "reveal:false"])
-	popup.window.visible = true
-	f.log.length = 0
-	popup.key.onKeyPressed("controller", 27, 9, 0)
-	assert.deepEqual(f.log, ["hide", "reveal:false"])
-	assert.deepEqual(keys, [["controller", 27, 9, 0, popup.window]])
-	popup.window.visible = true
-	f.log.length = 0
-	popup.key.onKeyPressed("controller", 65, 38, 0)
-	assert.deepEqual(f.log, [])
+	fixture.log.length = 0
+	popup.click.emit("pressed", 1, 15, 15)
+	assert.deepEqual(fixture.log, [])
+	popup.click.emit("pressed", 1, 50, 15)
+	assert.deepEqual(fixture.log, ["hide", "reveal:false"])
 
-	const unmounted = f.render({ visible: true })
-	f.log.length = 0
-	unmounted.click.onPressed(null, 1, 50, 50)
-	assert.deepEqual(f.log, [])
+	popup.window.visible = true
+	fixture.log.length = 0
+	popup.key.emit("key-pressed", 27, 9, 0)
+	assert.deepEqual(fixture.log, ["hide", "reveal:false"])
+	assert.deepEqual(keys, [[27, 0]])
 
-	const kept = f.render({ visible: true, handle_closing: false })
-	kept.mount()
-	f.log.length = 0
-	kept.click.onPressed(null, 1, 50, 50)
-	kept.key.onKeyPressed("controller", 27, 9, 0)
-	assert.deepEqual(f.log, [])
+	popup.window.visible = true
+	fixture.log.length = 0
+	popup.key.emit("key-pressed", 65, 38, 4)
+	assert.deepEqual(fixture.log, [])
+	assert.deepEqual(keys, [
+		[27, 0],
+		[65, 4],
+	])
+
+	const unmounted = fixture.render({ visible: true }, true, true)
+	assert.equal(unmounted.closed_before_mount, false)
+
+	const kept = fixture.render({ visible: true, handle_closing: false })
+	fixture.log.length = 0
+	kept.click.emit("pressed", 1, 50, 50)
+	kept.key.emit("key-pressed", 27, 9, 0)
+	assert.deepEqual(fixture.log, [])
 })
 
-test("cleanup hides the window immediately", async () => {
-	const f = await popup_fixture()
-	const popup = f.render({ visible: true })
-	popup.mount()
-	f.log.length = 0
-	for (const cleanup of f.cleanups) cleanup()
-	assert.deepEqual(f.log, ["super.hide", "notify:visible"])
+test("cleanup hides the window immediately", async (t) => {
+	const fixture = await popup_fixture(t)
+	const popup = fixture.render({ visible: true })
+	fixture.log.length = 0
+	popup.dispose()
+	assert.deepEqual(fixture.log, ["super.hide", "notify:visible"])
 })
 
-test("bar-attached popups sit on the bar edge above the dock and ignore other reserved zones", async () => {
-	const f = await popup_fixture()
-	const plain = f.render()
-	assert.equal(plain.props.marginTop, undefined)
-	assert.equal(plain.props.marginBottom, undefined)
+test("bar-attached popups sit on the bar edge above the dock and ignore other reserved zones", async (t) => {
+	const fixture = await popup_fixture(t)
+	const plain = fixture.render()
+	assert.equal(plain.window.marginTop, undefined)
+	assert.equal(plain.window.marginBottom, undefined)
 
-	const attached = f.render({ attach_to_bar: true })
-	assert.equal(attached.props.attach_to_bar, undefined)
-	assert.equal(attached.props.exclusivity, 2)
-	assert.equal(attached.props.layer, 3)
-	f.module.set_bar_thickness(40)
-	assert.equal(attached.props.marginTop(), 40)
-	assert.equal(attached.props.marginBottom(), 0)
+	const attached = fixture.render({ attach_to_bar: true })
+	assert.equal(attached.window.exclusivity, 2)
+	assert.equal(attached.window.layer, 3)
 
-	f.set_bar_position("bottom-center")
-	assert.equal(attached.props.marginTop(), 0)
-	assert.equal(attached.props.marginBottom(), 40)
-	f.module.set_bar_thickness(52)
-	assert.equal(attached.props.marginBottom(), 52)
+	fixture.module.set_bar_thickness(40)
+	assert.equal(attached.window.marginTop, 40)
+	assert.equal(attached.window.marginBottom, 0)
+
+	fixture.set_bar_position("bottom-center")
+	assert.equal(attached.window.marginTop, 0)
+	assert.equal(attached.window.marginBottom, 40)
+
+	fixture.module.set_bar_thickness(52)
+	assert.equal(attached.window.marginBottom, 52)
+})
+
+test("synchronous collapse only invokes superclass hide once", async (t) => {
+	const fixture = await popup_fixture(t)
+	const popup = fixture.render({ visible: true })
+	const revealer = popup.revealer_node
+	const set = revealer.set_reveal_child
+	revealer.set_reveal_child = (value) => {
+		set(value)
+		if (!value) popup.revealer_node.emit("notify::child-revealed")
+	}
+	popup.window.hide()
+	assert.equal(fixture.log.filter((line) => line === "super.hide").length, 1)
 })

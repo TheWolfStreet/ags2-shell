@@ -24,10 +24,19 @@ group_alive() {
 stop_ags() {
   [[ -n $ags_pid ]] || return 0
   if owns_instance; then
-    local response
-    response=$(ags request -i "$instance_name" quit 2>&1) || printf 'Graceful quit request failed: %s\n' "$response" >&2
-    if [[ $response == accepted ]]; then
-      for attempt in {1..50}; do
+    local response status timed_out=false
+    response=$(timeout -k 1s 5s ags request --instance "$instance_name" quit 2>&1) || {
+      status=$?
+      if [[ $status == 124 || $status == 137 ]]; then
+        timed_out=true
+        printf 'Graceful quit request timed out (%s): %s\n' "$status" "$response" >&2
+      else
+        printf 'Graceful quit request failed (%s): %s\n' "$status" "$response" >&2
+      fi
+      response=
+    }
+    if [[ $response == accepted ]] || $timed_out; then
+      for ((attempt = 0; attempt < 50; attempt++)); do
         owns_instance || break
         sleep 0.1
       done
@@ -86,20 +95,16 @@ for arg in "$@"; do
   esac
 done
 
-for program in sass find sort mktemp cmp; do
+programs=(sass find sort mktemp cmp)
+if ! $build_once; then
+  programs+=(ags inotifywait pkill setsid busctl ps timeout)
+fi
+for program in "${programs[@]}"; do
   command -v "$program" >/dev/null || {
     printf 'Missing command: %s\n' "$program" >&2
     exit 1
   }
 done
-if ! $build_once; then
-  for program in ags inotifywait pkill setsid busctl ps; do
-    command -v "$program" >/dev/null || {
-      printf 'Missing command: %s\n' "$program" >&2
-      exit 1
-    }
-  done
-fi
 
 export AGS2SHELL_STYLES="$root"
 cd "$root"
@@ -107,17 +112,23 @@ cd "$root"
 if $build_once; then exit 0; fi
 
 watch_events=close_write,create,delete,moved_to,moved_from
+stop_watcher() {
+  kill "$watcher" 2>/dev/null || true
+  wait "$watcher" 2>/dev/null || true
+}
 (
-  while true; do
-    if ! changed=$(inotifywait -qre "$watch_events" --format "%w%f" --include '\.scss$' "$root/style" "$root/widget"); then
-      printf 'SCSS watcher failed\n' >&2
-      exit 1
-    fi
-    [[ $changed == */widgets.scss ]] && continue
+  exec 3< <(inotifywait -mqre "$watch_events" --format "%w%f" --include '\.scss$' "$root/style" "$root/widget")
+  watcher=$!
+  trap stop_watcher EXIT
+  while IFS= read -r changed <&3; do
+    [[ $changed == "$root/style/widgets.scss" ]] && continue
+    while IFS= read -r -t 0.02 changed <&3; do :; done
     if ! "$root/style/compile/build.sh"; then
       printf 'SCSS compilation failed; watching for corrections\n' >&2
     fi
   done
+  printf 'SCSS watcher failed\n' >&2
+  exit 1
 ) &
 scss_watch_pid=$!
 
@@ -133,8 +144,11 @@ while true; do
   setsid ags run -g 4 shell/main.tsx "${shell_args[@]}" &
   ags_pid=$!
   (
-    while changed=$(inotifywait -qre "$watch_events" --format "%w%f" \
-      --exclude '(^|/)(node_modules|\.git|@girs)(/|$)' "$root"); do
+    exec 3< <(inotifywait -mqre "$watch_events" --format "%w%f" \
+      --exclude '(^|/)(node_modules|\.git|@girs)(/|$)' "$root")
+    watcher=$!
+    trap stop_watcher EXIT
+    while IFS= read -r changed <&3; do
       [[ $changed == *.ts || $changed == *.tsx ]] && exit 0
     done
     exit 1

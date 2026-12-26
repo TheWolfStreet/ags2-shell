@@ -1,14 +1,21 @@
+import { normalize_query } from "$lib/text"
+
 export function rank_apps<T>(
 	index: Array<{ app: T; name: string }>,
 	query: string,
 	limit: number,
 ): T[] {
-	const normalized = query.trim().toLowerCase()
+	const normalized = normalize_query(query)
 	if (!normalized || !Number.isFinite(limit) || limit < 0) return []
+
 	const count = limit === 0 ? 9 : Math.floor(limit)
-	return index
-		.map((item) => ({ ...item, match: item.name.indexOf(normalized) }))
-		.filter((item) => item.match >= 0)
+	const matches: { app: T; name: string; match: number }[] = []
+
+	for (const { app, name } of index) {
+		const match = name.indexOf(normalized)
+		if (match >= 0) matches.push({ app, name, match })
+	}
+	return matches
 		.sort(
 			(left, right) =>
 				left.match - right.match || left.name.localeCompare(right.name),

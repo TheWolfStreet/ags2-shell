@@ -1,14 +1,14 @@
 import assert from "node:assert/strict"
-import test from "node:test"
+import test, { type TestContext } from "node:test"
+
 import { load_module } from "../load_module.ts"
-import * as lua from "../../lib/lua.ts"
 import * as icons from "../../lib/icons.ts"
 import {
-	accessor,
-	with_hyprland_command,
-	for_node,
-	create_state,
-	jsx_runtime,
+	gnim,
+	emitter,
+	mount,
+	create_jsx,
+	load_hyprland,
 	make,
 	nodes,
 	tick,
@@ -16,7 +16,6 @@ import {
 
 const monitor_configuration = await load_module(
 	"service/monitor_configuration.ts",
-	{ "$lib/lua": lua },
 )
 
 function monitor(name: string, fields: Record<string, unknown> = {}) {
@@ -36,12 +35,20 @@ function monitor(name: string, fields: Record<string, unknown> = {}) {
 	}
 }
 
-async function mirroring({
-	monitors = [monitor("eDP-1"), monitor("DP-1", { x: 1920 })],
-	focused = "eDP-1",
-	opened = "mirror-selector",
-	scale = 100,
-} = {}) {
+async function display_mirroring_fixture(
+	t: TestContext,
+	{
+		monitors = [monitor("eDP-1"), monitor("DP-1", { x: 1920 })],
+		focused = "eDP-1",
+		opened = "mirror-selector",
+		scale = 100,
+	}: {
+		monitors?: Record<string, unknown>[]
+		focused?: string
+		opened?: string
+		scale?: number
+	} = {},
+) {
 	const state = {
 		monitors: monitors as unknown,
 		read: async () => JSON.stringify(state.monitors),
@@ -49,32 +56,25 @@ async function mirroring({
 		write: async (_command: string) => state.reply,
 		focused,
 	}
+
 	const reads: string[] = []
 	const messages: string[] = []
 	const errors: unknown[][] = []
 	const handlers = new Map<string, () => void>()
 	const signals = new Map<number, string>()
 	let serial = 0
-	const subscribers: (() => void)[] = []
-	const cleanups: (() => void)[] = []
 	const delays: number[] = []
-	let opened_name = opened
-	const opened_menu = Object.assign(
-		accessor(() => opened_name),
-		{
-			subscribe: (callback: () => void) => {
-				subscribers.push(callback)
-				return () => subscribers.splice(subscribers.indexOf(callback), 1)
-			},
-		},
+	const [opened_menu, set_opened_menu] = gnim.createState(opened)
+	const [scale_option] = gnim.createState(scale)
+	const jsx_runtime = create_jsx((type, props) =>
+		Object.assign(emitter(), make(type, props)),
 	)
-	const scale_option = accessor(() => scale)
 	const imports = {
 		"ags/gtk4": {
 			Gtk: {
 				Orientation: { VERTICAL: 1 },
-				Align: { CENTER: 1 },
-				PolicyType: { NEVER: 1 },
+				Align: { CENTER: 3 },
+				PolicyType: { NEVER: 2 },
 				ScrolledWindow: "scroll",
 			},
 		},
@@ -86,25 +86,21 @@ async function mirroring({
 				return { cancel() {} }
 			},
 		},
-		ags: {
-			createState: create_state,
-			onCleanup: (cleanup: () => void) => cleanups.push(cleanup),
-			For: for_node,
-		},
+		ags: { ...gnim },
 		"widget/shared/Placeholder": {
 			Placeholder: (props) => make("placeholder", props),
 		},
-		"./MenuControls": {
+		"./SubmenuControls": {
 			ToggleButton: (props) => make("toggle", props),
 			Menu: (props) => make("menu", props),
 			quick_settings_submenu: {
 				opened: opened_menu,
 				toggle(name: string) {
-					opened_name = opened_name === name ? "" : name
+					set_opened_menu(opened_menu.peek() === name ? "" : name)
 				},
 			},
 		},
-		"$lib/hyprland": with_hyprland_command({
+		"$lib/hyprland": await load_hyprland({
 			hyprland: {
 				get focusedMonitor() {
 					return { name: state.focused }
@@ -120,6 +116,7 @@ async function mirroring({
 						reads.push(command)
 						return state.read()
 					}
+
 					messages.push(command)
 					const reply = await state.write(command)
 					if (reply === "ok" && command.includes("disabled ="))
@@ -136,21 +133,26 @@ async function mirroring({
 		}),
 		"$service/monitor_configuration": monitor_configuration,
 		"$shell/options": {
-			default: { transition: { duration: 0 }, scale: scale_option },
+			default: { transition: { duration: 0 } },
 			scaled: (px: number) =>
 				scale_option.as((s) => Math.round((px * s) / 100)),
 		},
 	}
+
 	const { DisplayMirroring } = await load_module(
 		"widget/Bar/components/QuickSettings/components/DisplayMirroring.tsx",
 		imports,
 	)
 	await tick()
-	const original_error = console.error
-	console.error = (...args) => errors.push(args)
-	let root = DisplayMirroring.Selector()
+
+	const error_mock = t.mock.method(console, "error", (...args) =>
+		errors.push(args),
+	)
+	let mounted = mount(() => DisplayMirroring.Selector())
 	await tick()
-	const buttons = () => nodes(root).filter((node) => node.type === "button")
+
+	const buttons = () =>
+		nodes(mounted.tree).filter((node) => node.type === "button")
 	const entry = (name: string) =>
 		buttons().find((button) =>
 			nodes(button).some(
@@ -165,18 +167,15 @@ async function mirroring({
 		messages,
 		errors,
 		handlers,
-		subscribers,
-		cleanups,
 		delays,
-		root: () => root,
+		root: () => mounted.tree,
+		dispose: () => mounted.dispose(),
 		remount: async () => {
-			root = DisplayMirroring.Selector()
+			mounted = mount(() => DisplayMirroring.Selector())
 			await tick()
 		},
-		open: (name: string) => {
-			opened_name = name
-			for (const subscriber of [...subscribers]) subscriber()
-		},
+		open: set_opened_menu,
+		opened: opened_menu,
 		buttons,
 		labels: () =>
 			buttons().map(
@@ -186,17 +185,18 @@ async function mirroring({
 		click: async (name: string) => {
 			const button = entry(name)
 			assert.ok(button, name)
-			button.props.onClicked()
+			button.emit("clicked")
 			await tick()
 			await tick()
 		},
 		restore: () => {
-			console.error = original_error
+			mounted.dispose()
+			error_mock.mock.restore()
 		},
 	}
 }
 
-test("externally mirrored target can be unmirrored without a saved snapshot", async () => {
+test("externally mirrored target can be unmirrored without a saved snapshot", async (t) => {
 	const target = monitor("DP-1", {
 		mirrorOf: "eDP-1",
 		width: 2560,
@@ -206,87 +206,94 @@ test("externally mirrored target can be unmirrored without a saved snapshot", as
 		scale: 1.5,
 		transform: 1,
 	})
-	const t = await mirroring({ monitors: [monitor("eDP-1"), target] })
+	const fixture = await display_mirroring_fixture(t, {
+		monitors: [monitor("eDP-1"), target],
+	})
 	try {
-		const [button] = t.buttons()
+		const [button] = fixture.buttons()
 		assert.ok(button)
 		assert.notEqual(button.props.sensitive, false)
-		await t.click("DP-1")
-		assert.deepEqual(t.reads, [
+		await fixture.click("DP-1")
+		assert.deepEqual(fixture.reads, [
 			"j/monitors all",
 			"j/monitors all",
 			"j/monitors all",
 			"j/monitors all",
 		])
-		assert.deepEqual(t.messages, [
+		assert.deepEqual(fixture.messages, [
 			'eval hl.monitor({ output = "DP-1", mode = "2560x1440@60", position = "2560x120", scale = 1.5, transform = 1, mirror = "eDP-1", disabled = true })',
 			'eval hl.monitor({ output = "DP-1", mode = "2560x1440@60", position = "2560x120", scale = 1.5, transform = 1, mirror = "none", disabled = false })',
 		])
-		assert.deepEqual(t.errors, [])
+		assert.deepEqual(fixture.errors, [])
 	} finally {
-		t.restore()
+		fixture.restore()
 	}
 })
 
-test("numeric mirror IDs are restored using their connector names", async () => {
-	const t = await mirroring({
+test("numeric mirror IDs are restored using their connector names", async (t) => {
+	const fixture = await display_mirroring_fixture(t, {
 		monitors: [
 			monitor("eDP-1", { id: 0 }),
 			monitor("DP-1", { id: 2, mirrorOf: "0" }),
 		],
 	})
 	try {
-		await t.click("DP-1")
-		assert.match(t.messages[0], /mirror = "eDP-1", disabled = true/)
-		assert.match(t.messages[1], /mirror = "none", disabled = false/)
-		assert.deepEqual(t.errors, [])
+		await fixture.click("DP-1")
+		assert.match(fixture.messages[0], /mirror = "eDP-1", disabled = true/)
+		assert.match(fixture.messages[1], /mirror = "none", disabled = false/)
+		assert.deepEqual(fixture.errors, [])
 	} finally {
-		t.restore()
+		fixture.restore()
 	}
 })
 
-test("mirroring prefers the focused source and unmirroring restores the saved snapshot", async () => {
+test("mirroring prefers the focused source and unmirroring restores the saved snapshot", async (t) => {
 	const panel = monitor("eDP-1")
 	const external = monitor("DP-1", { x: 1920, scale: 1.25 })
 	const third = monitor("HDMI-A-1", { x: 3840 })
-	const t = await mirroring({
+	const fixture = await display_mirroring_fixture(t, {
 		monitors: [external, panel, third],
 		focused: "eDP-1",
 	})
 	try {
-		assert.deepEqual(t.labels(), ["External (DP-1) ", "External (HDMI-A-1) "])
-		await t.click("DP-1")
-		assert.deepEqual(t.messages, [
+		assert.deepEqual(fixture.labels(), [
+			"External (DP-1) ",
+			"External (HDMI-A-1) ",
+		])
+		await fixture.click("DP-1")
+		assert.deepEqual(fixture.messages, [
 			'eval hl.monitor({ output = "DP-1", mode = "1920x1080@60", position = "1920x0", scale = 1.25, transform = 0, mirror = "eDP-1" })',
 		])
-		t.state.monitors = [
+
+		fixture.state.monitors = [
 			{ ...external, mirrorOf: "eDP-1", x: 0, scale: 1 },
 			panel,
 			third,
 		]
-		t.handlers.get("monitor-added")!()
+		fixture.handlers.get("monitor-added")!()
 		await tick()
-		assert.deepEqual(t.labels(), [
+		assert.deepEqual(fixture.labels(), [
 			"External (DP-1) (Mirrored)",
 			"External (HDMI-A-1) ",
 		])
-		await t.click("DP-1")
+
+		await fixture.click("DP-1")
 		assert.equal(
-			t.messages[1],
+			fixture.messages[1],
 			'eval hl.monitor({ output = "DP-1", mode = "1920x1080@60", position = "0x0", scale = 1, transform = 0, mirror = "eDP-1", disabled = true })',
 		)
 		assert.equal(
-			t.messages[2],
+			fixture.messages[2],
 			'eval hl.monitor({ output = "DP-1", mode = "1920x1080@60", position = "1920x0", scale = 1.25, transform = 0, mirror = "none", disabled = false })',
 		)
-		assert.deepEqual(t.errors, [])
+		assert.deepEqual(fixture.errors, [])
 	} finally {
-		t.restore()
+		fixture.restore()
 	}
 })
 
-test("the first enabled unmirrored monitor is the source when the focused one is ineligible", async () => {
-	const t = await mirroring({
+test("the first enabled unmirrored monitor is the source when the focused one is ineligible", async (t) => {
+	const fixture = await display_mirroring_fixture(t, {
 		monitors: [
 			monitor("eDP-1", { disabled: true }),
 			monitor("DP-1", { mirrorOf: "HDMI-A-1" }),
@@ -296,446 +303,577 @@ test("the first enabled unmirrored monitor is the source when the focused one is
 		focused: "eDP-1",
 	})
 	try {
-		assert.deepEqual(t.labels(), [
+		assert.deepEqual(fixture.labels(), [
 			"External (DP-1) (Mirrored)",
 			"External (DP-2) ",
 		])
-		await t.click("DP-2")
-		assert.match(t.messages[0], /output = "DP-2".*mirror = "HDMI-A-1"/)
+		await fixture.click("DP-2")
+		assert.match(fixture.messages[0], /output = "DP-2".*mirror = "HDMI-A-1"/)
 	} finally {
-		t.restore()
+		fixture.restore()
 	}
 })
 
-test("unmirroring waits for the output to disable and retains its snapshot during removal", async () => {
+test("unmirroring waits for the output to disable and retains its snapshot during removal", async (t) => {
 	const panel = monitor("eDP-1")
 	const external = monitor("DP-1", { x: 1920, scale: 1.25 })
-	const t = await mirroring({ monitors: [panel, external] })
+	const fixture = await display_mirroring_fixture(t, {
+		monitors: [panel, external],
+	})
 	try {
-		await t.click("DP-1")
-		t.state.monitors = [panel, { ...external, x: 0, mirrorOf: "eDP-1" }]
-		const read = t.state.read
+		await fixture.click("DP-1")
+
+		fixture.state.monitors = [panel, { ...external, x: 0, mirrorOf: "eDP-1" }]
+		const read = fixture.state.read
 		let disabled_reads = 0
 		let removed = false
-		t.state.read = async () => {
-			const monitors = t.state.monitors as ReturnType<typeof monitor>[]
+		fixture.state.read = async () => {
+			const monitors = fixture.state.monitors as ReturnType<typeof monitor>[]
 			if (monitors.some((monitor) => monitor.disabled)) {
 				disabled_reads++
-				if (!removed) {
-					removed = true
-					t.handlers.get("monitor-removed")!()
-				}
 				if (disabled_reads < 3)
 					return JSON.stringify(
 						monitors.map((monitor) => ({ ...monitor, disabled: false })),
 					)
+				if (!removed) {
+					removed = true
+					fixture.handlers.get("monitor-removed")!()
+				}
 			}
 			return read()
 		}
-		await t.click("DP-1")
-		assert.ok(t.delays.length > 0)
-		assert.ok(t.delays.every((delay) => delay === 25))
-		assert.match(t.messages[1], /disabled = true/)
+		let refuse_restore = true
+		fixture.state.write = async (command) => {
+			if (refuse_restore && command.includes('mirror = "none"'))
+				return "restore refused"
+			return "ok"
+		}
+
+		await fixture.click("DP-1")
+		assert.ok(fixture.delays.length > 0)
+		assert.ok(fixture.delays.every((delay) => delay === 25))
+		assert.match(fixture.messages[1], /disabled = true/)
 		assert.match(
-			t.messages[2],
+			fixture.messages[2],
 			/position = "1920x0".*scale = 1.25.*mirror = "none", disabled = false/,
 		)
-		assert.deepEqual(t.errors, [])
+		assert.match(String(fixture.errors[0][1]), /restore refused/)
+
+		refuse_restore = false
+		fixture.handlers.get("monitor-added")!()
+		await tick()
+		await fixture.click("DP-1")
+		assert.match(
+			fixture.messages.at(-1)!,
+			/position = "1920x0".*scale = 1.25.*mirror = "none", disabled = false/,
+		)
 	} finally {
-		t.restore()
+		fixture.restore()
 	}
 })
 
-test("a refused output reset leaves the mirrored display enabled", async () => {
-	const t = await mirroring({
+test("a refused output reset leaves the mirrored display enabled", async (t) => {
+	const fixture = await display_mirroring_fixture(t, {
 		monitors: [monitor("eDP-1"), monitor("DP-1", { mirrorOf: "eDP-1" })],
 	})
 	try {
-		t.state.reply = "reset refused"
-		await t.click("DP-1")
-		assert.equal(t.messages.length, 1)
-		assert.match(t.messages[0], /disabled = true/)
-		assert.equal((t.state.monitors as any[])[1].disabled, false)
-		assert.equal(t.errors.length, 1)
-		assert.match(String(t.errors[0][1]), /reset refused/)
+		fixture.state.reply = "reset refused"
+		await fixture.click("DP-1")
+		assert.equal(fixture.messages.length, 1)
+		assert.match(fixture.messages[0], /disabled = true/)
+		assert.equal((fixture.state.monitors as any[])[1].disabled, false)
+		assert.equal(fixture.errors.length, 1)
+		assert.match(String(fixture.errors[0][1]), /reset refused/)
 	} finally {
-		t.restore()
+		fixture.restore()
 	}
 })
 
-test("a failed unmirror restores the enabled mirror and preserves its saved layout", async () => {
+test("a failed unmirror restores the enabled mirror and preserves its saved layout", async (t) => {
 	const panel = monitor("eDP-1")
 	const external = monitor("DP-1", { x: 1920, scale: 1.25 })
-	const t = await mirroring({ monitors: [panel, external] })
+	const fixture = await display_mirroring_fixture(t, {
+		monitors: [panel, external],
+	})
 	try {
-		await t.click("DP-1")
-		t.state.monitors = [panel, { ...external, x: 0, mirrorOf: "eDP-1" }]
-		t.state.write = async (command) =>
+		await fixture.click("DP-1")
+		fixture.state.monitors = [panel, { ...external, x: 0, mirrorOf: "eDP-1" }]
+		fixture.state.write = async (command) =>
 			command.includes('mirror = "none"') ? "unmirror refused" : "ok"
-		await t.click("DP-1")
-		assert.equal(t.messages.length, 4)
-		assert.match(t.messages[3], /mirror = "eDP-1", disabled = false/)
-		assert.equal((t.state.monitors as any[])[1].disabled, false)
-		assert.equal(t.errors.length, 1)
-		assert.match(String(t.errors[0][1]), /unmirror refused/)
-		t.state.write = async () => "ok"
-		await t.click("DP-1")
-		assert.match(t.messages.at(-1)!, /position = "1920x0".*mirror = "none"/)
+		await fixture.click("DP-1")
+		assert.equal(fixture.messages.length, 4)
+		assert.match(fixture.messages[3], /mirror = "eDP-1", disabled = false/)
+		assert.equal((fixture.state.monitors as any[])[1].disabled, false)
+		assert.equal(fixture.errors.length, 1)
+		assert.match(String(fixture.errors[0][1]), /unmirror refused/)
+
+		fixture.state.write = async () => "ok"
+		await fixture.click("DP-1")
+		assert.match(
+			fixture.messages.at(-1)!,
+			/position = "1920x0".*mirror = "none"/,
+		)
 	} finally {
-		t.restore()
+		fixture.restore()
 	}
 })
 
-test("a reset that never disables times out and restores the display", async () => {
+test("a reset that never disables times out and restores the display", async (t) => {
 	const panel = monitor("eDP-1")
 	const external = monitor("DP-1", { mirrorOf: "eDP-1" })
-	const t = await mirroring({ monitors: [panel, external] })
+	const fixture = await display_mirroring_fixture(t, {
+		monitors: [panel, external],
+	})
 	try {
-		t.state.read = async () => JSON.stringify([panel, external])
-		await t.click("DP-1")
-		assert.equal(t.delays.length, 20)
-		assert.deepEqual(t.delays, Array(20).fill(25))
-		assert.equal(t.messages.length, 2)
-		assert.match(t.messages[1], /mirror = "eDP-1", disabled = false/)
-		assert.equal(t.errors.length, 1)
-		assert.match(String(t.errors[0][1]), /Timed out disabling monitor: DP-1/)
+		fixture.state.read = async () => JSON.stringify([panel, external])
+		await fixture.click("DP-1")
+		assert.equal(fixture.delays.length, 20)
+		assert.deepEqual(fixture.delays, Array(20).fill(25))
+		assert.equal(fixture.messages.length, 2)
+		assert.match(fixture.messages[1], /mirror = "eDP-1", disabled = false/)
+		assert.equal(fixture.errors.length, 1)
+		assert.match(
+			String(fixture.errors[0][1]),
+			/Timed out disabling monitor: DP-1/,
+		)
 	} finally {
-		t.restore()
+		fixture.restore()
 	}
 })
 
-test("a failed monitor read during reset restores the display and reports the cause", async () => {
-	const t = await mirroring({
+test("a failed monitor read during reset restores the display and reports the cause", async (t) => {
+	const fixture = await display_mirroring_fixture(t, {
 		monitors: [monitor("eDP-1"), monitor("DP-1", { mirrorOf: "eDP-1" })],
 	})
 	try {
 		let reads = 0
-		const read = t.state.read
-		t.state.read = async () => (++reads === 1 ? read() : "not json")
-		await t.click("DP-1")
-		assert.equal(t.messages.length, 2)
-		assert.match(t.messages[1], /mirror = "eDP-1", disabled = false/)
-		assert.equal(t.errors.length, 1)
-		assert.ok(t.errors[0][1] instanceof SyntaxError)
+		const read = fixture.state.read
+		fixture.state.read = async () => (++reads === 1 ? read() : "not json")
+		await fixture.click("DP-1")
+		assert.equal(fixture.messages.length, 2)
+		assert.match(fixture.messages[1], /mirror = "eDP-1", disabled = false/)
+		assert.equal(fixture.errors.length, 1)
+		assert.ok(fixture.errors[0][1] instanceof SyntaxError)
 	} finally {
-		t.restore()
+		fixture.restore()
 	}
 })
 
-test("a monitor disappearing during reset reports the disappearance without leaving work pending", async () => {
+test("a monitor disappearing during reset reports the disappearance without leaving work pending", async (t) => {
 	const panel = monitor("eDP-1")
-	const t = await mirroring({
+	const fixture = await display_mirroring_fixture(t, {
 		monitors: [panel, monitor("DP-1", { mirrorOf: "eDP-1" })],
 	})
 	try {
 		let reads = 0
-		const read = t.state.read
-		t.state.read = async () =>
+		const read = fixture.state.read
+		fixture.state.read = async () =>
 			++reads === 1 ? read() : JSON.stringify([panel])
-		await t.click("DP-1")
-		assert.equal(t.messages.length, 2)
-		assert.match(t.messages[1], /mirror = "eDP-1", disabled = false/)
-		assert.equal(t.delays.length, 0)
-		assert.equal(t.errors.length, 1)
-		assert.match(String(t.errors[0][1]), /Monitor disappeared: DP-1/)
+		await fixture.click("DP-1")
+		assert.equal(fixture.messages.length, 2)
+		assert.match(fixture.messages[1], /mirror = "eDP-1", disabled = false/)
+		assert.equal(fixture.delays.length, 0)
+		assert.equal(fixture.errors.length, 1)
+		assert.match(String(fixture.errors[0][1]), /Monitor disappeared: DP-1/)
 	} finally {
-		t.restore()
+		fixture.restore()
 	}
 })
 
-test("a failed mirror rollback is reported separately from the unmirror failure", async () => {
-	const t = await mirroring({
+test("a failed mirror rollback is reported separately from the unmirror failure", async (t) => {
+	const fixture = await display_mirroring_fixture(t, {
 		monitors: [monitor("eDP-1"), monitor("DP-1", { mirrorOf: "eDP-1" })],
 	})
 	try {
-		t.state.write = async (command) =>
+		fixture.state.write = async (command) =>
 			command.includes("disabled = true") ? "ok" : "enable refused"
-		await t.click("DP-1")
-		assert.equal(t.messages.length, 3)
+		await fixture.click("DP-1")
+		assert.equal(fixture.messages.length, 3)
 		assert.deepEqual(
-			t.errors.map(([tag]) => tag),
+			fixture.errors.map(([tag]) => tag),
 			[
 				"display_mirroring: Failed to restore display",
 				"display_mirroring: Failed to change display configuration",
 			],
 		)
 	} finally {
-		t.restore()
+		fixture.restore()
 	}
 })
 
-test("a target without any source monitor logs and sends nothing", async () => {
-	const t = await mirroring({
+test("a target without any source monitor logs and sends nothing", async (t) => {
+	const fixture = await display_mirroring_fixture(t, {
 		monitors: [monitor("eDP-1", { mirrorOf: "DP-1" }), monitor("DP-1")],
 		focused: "DP-1",
 	})
 	try {
-		await t.click("eDP-1")
-		t.state.monitors = [monitor("eDP-1", { disabled: true }), monitor("DP-1")]
-		await t.click("eDP-1")
-		assert.equal(t.messages.length, 2)
-		assert.match(t.messages[0], /disabled = true/)
-		assert.match(t.messages[1], /mirror = "none", disabled = false/)
-		t.state.monitors = [monitor("eDP-1"), monitor("DP-1", { disabled: true })]
-		await t.click("eDP-1")
-		assert.deepEqual(t.errors, [
+		await fixture.click("eDP-1")
+		fixture.state.monitors = [
+			monitor("eDP-1", { disabled: true }),
+			monitor("DP-1"),
+		]
+		await fixture.click("eDP-1")
+		assert.equal(fixture.messages.length, 2)
+		assert.match(fixture.messages[0], /disabled = true/)
+		assert.match(fixture.messages[1], /mirror = "none", disabled = false/)
+
+		fixture.state.monitors = [
+			monitor("eDP-1"),
+			monitor("DP-1", { disabled: true }),
+		]
+		await fixture.click("eDP-1")
+		assert.deepEqual(fixture.errors, [
 			["display_mirroring: No source monitor available"],
 		])
-		assert.equal(t.messages.length, 2)
+		assert.equal(fixture.messages.length, 2)
 	} finally {
-		t.restore()
+		fixture.restore()
 	}
 })
 
-test("a rejected command is logged, not remembered and does not refresh", async () => {
-	const t = await mirroring()
+test("a rejected command is logged, not remembered and does not refresh", async (t) => {
+	const fixture = await display_mirroring_fixture(t)
 	try {
-		t.state.reply = "error: bad monitor"
-		const reads = t.reads.length
-		await t.click("DP-1")
-		assert.equal(t.reads.length, reads + 1)
-		assert.equal(t.errors.length, 1)
+		fixture.state.reply = "error: bad monitor"
+		const reads = fixture.reads.length
+		await fixture.click("DP-1")
+		assert.equal(fixture.reads.length, reads + 1)
+		assert.equal(fixture.errors.length, 1)
 		assert.equal(
-			t.errors[0][0],
+			fixture.errors[0][0],
 			"display_mirroring: Failed to change display configuration",
 		)
-		assert.match(String(t.errors[0][1]), /bad monitor/)
-		t.state.reply = "ok"
-		t.state.monitors = [
+		assert.match(String(fixture.errors[0][1]), /bad monitor/)
+
+		fixture.state.reply = "ok"
+		fixture.state.monitors = [
 			monitor("eDP-1"),
 			monitor("DP-1", { x: 50, mirrorOf: "eDP-1" }),
 		]
-		await t.click("DP-1")
-		assert.match(t.messages.at(-1)!, /position = "50x0".*mirror = "none"/)
+		await fixture.click("DP-1")
+		assert.match(fixture.messages.at(-1)!, /position = "50x0".*mirror = "none"/)
 	} finally {
-		t.restore()
+		fixture.restore()
 	}
 })
 
-test("monitor read failures are logged with the read tag and keep the list", async () => {
-	const t = await mirroring()
+test("monitor read failures are logged with the read tag and keep the list", async (t) => {
+	const fixture = await display_mirroring_fixture(t)
 	try {
-		const before = t.labels()
+		const before = fixture.labels()
 		const failure = new Error("socket closed")
-		t.state.read = async () => {
+		fixture.state.read = async () => {
 			throw failure
 		}
-		t.handlers.get("monitor-added")!()
+		fixture.handlers.get("monitor-added")!()
 		await tick()
-		t.state.read = async () => "not json"
-		t.handlers.get("monitor-removed")!()
+
+		fixture.state.read = async () => "not json"
+		fixture.handlers.get("monitor-removed")!()
 		await tick()
-		t.state.read = async () => JSON.stringify({ name: "DP-1" })
-		t.handlers.get("monitor-added")!()
+
+		fixture.state.read = async () => JSON.stringify({ name: "DP-1" })
+		fixture.handlers.get("monitor-added")!()
 		await tick()
-		t.state.read = async () => JSON.stringify([monitor("DP-1", { width: 0 })])
-		t.handlers.get("monitor-added")!()
+
+		fixture.state.read = async () =>
+			JSON.stringify([monitor("DP-1", { width: 0 })])
+		fixture.handlers.get("monitor-added")!()
 		await tick()
-		t.state.read = async () =>
+
+		fixture.state.read = async () =>
 			JSON.stringify([monitor("DP-1", { mirrorOf: 3 })])
-		t.handlers.get("monitor-added")!()
+		fixture.handlers.get("monitor-added")!()
 		await tick()
 		assert.deepEqual(
-			t.errors.map(([tag]) => tag),
+			fixture.errors.map(([tag]) => tag),
 			Array(5).fill("display_mirroring.read:"),
 		)
-		assert.equal(t.errors[0][1], failure)
-		assert.ok(t.errors[1][1] instanceof SyntaxError)
+		assert.equal(fixture.errors[0][1], failure)
+		assert.ok(fixture.errors[1][1] instanceof SyntaxError)
 		assert.equal(
-			(t.errors[2][1] as Error).message,
+			(fixture.errors[2][1] as Error).message,
 			"Invalid monitor configuration",
 		)
-		assert.deepEqual(t.labels(), before)
-		await t.click("DP-1")
-		assert.equal(t.errors.length, 6)
-		assert.deepEqual(t.messages, [])
+		assert.deepEqual(fixture.labels(), before)
+
+		await fixture.click("DP-1")
+		assert.equal(fixture.errors.length, 6)
+		assert.deepEqual(fixture.messages, [])
 	} finally {
-		t.restore()
+		fixture.restore()
 	}
 })
 
-test("disabled monitors may omit geometry and are never listed", async () => {
-	const t = await mirroring({
+test("a disabled monitor missing geometry invalidates the monitor snapshot", async (t) => {
+	const fixture = await display_mirroring_fixture(t, {
+		monitors: [
+			monitor("eDP-1"),
+			{ name: "DP-1", model: "External", disabled: true },
+		],
+	})
+	try {
+		assert.equal(fixture.errors.length, 1)
+		assert.equal(
+			(fixture.errors[0][1] as Error).message,
+			"Invalid monitor configuration",
+		)
+		assert.deepEqual(fixture.labels(), [])
+		const [placeholder, list] = nodes(fixture.root()).filter(
+			(node) => node.type === "revealer",
+		)
+		assert.equal(placeholder.revealChild, true)
+		assert.equal(list.revealChild, false)
+	} finally {
+		fixture.restore()
+	}
+})
+
+test("disabled monitors with zero geometry are hidden", async (t) => {
+	const fixture = await display_mirroring_fixture(t, {
 		monitors: [
 			monitor("eDP-1"),
 			monitor("DP-1", { disabled: true, width: 0, height: 0, scale: 0 }),
 		],
 	})
 	try {
-		assert.deepEqual(t.errors, [])
-		assert.deepEqual(t.labels(), [])
-		const [placeholder, list] = nodes(t.root()).filter(
-			(node) => node.type === "revealer",
-		)
-		assert.equal(placeholder.props.revealChild(), true)
-		assert.equal(list.props.revealChild(), false)
+		assert.deepEqual(fixture.errors, [])
+		assert.deepEqual(fixture.labels(), [])
 	} finally {
-		t.restore()
+		fixture.restore()
 	}
 })
 
-test("a click while one is pending is ignored", async () => {
-	const t = await mirroring()
+test("a click while one is pending is ignored", async (t) => {
+	const fixture = await display_mirroring_fixture(t)
 	try {
 		let release: () => void = () => {}
-		const read = t.state.read
-		t.state.read = () =>
+		const read = fixture.state.read
+		fixture.state.read = () =>
 			new Promise((resolve) => {
 				release = () => resolve(read())
 			})
-		const button = t.buttons()[0]
-		button.props.onClicked()
-		button.props.onClicked()
+		const button = fixture.buttons()[0]
+		button.emit("clicked")
+		button.emit("clicked")
+		fixture.buttons()[0].emit("clicked")
 		await tick()
-		assert.equal(t.reads.length, 2)
-		t.state.read = read
+		assert.equal(fixture.reads.length, 2)
+
+		fixture.state.read = read
 		release()
 		await tick()
 		await tick()
-		assert.equal(t.messages.length, 1)
-		button.props.onClicked()
+		assert.equal(fixture.messages.length, 1)
+
+		fixture.buttons()[0].emit("clicked")
 		await tick()
 		await tick()
-		assert.equal(t.messages.length, 2)
+		assert.equal(fixture.messages.length, 2)
 	} finally {
-		t.restore()
+		fixture.restore()
 	}
 })
 
-test("a snapshot is dropped once its monitor disappears", async () => {
-	const t = await mirroring()
+test("a snapshot is dropped once its monitor disappears", async (t) => {
+	const fixture = await display_mirroring_fixture(t)
 	try {
-		await t.click("DP-1")
-		t.state.monitors = [monitor("eDP-1"), monitor("DP-1", { disabled: true })]
-		t.handlers.get("monitor-removed")!()
+		await fixture.click("DP-1")
+		fixture.state.monitors = [
+			monitor("eDP-1"),
+			monitor("DP-1", { disabled: true }),
+		]
+		fixture.handlers.get("monitor-removed")!()
 		await tick()
-		t.state.monitors = [
+
+		fixture.state.monitors = [
 			monitor("eDP-1"),
 			monitor("DP-1", { x: 77, mirrorOf: "eDP-1" }),
 		]
-		t.handlers.get("monitor-added")!()
+		fixture.handlers.get("monitor-added")!()
 		await tick()
-		await t.click("DP-1")
-		assert.match(t.messages.at(-1)!, /position = "77x0".*mirror = "none"/)
+		await fixture.click("DP-1")
+		assert.match(fixture.messages.at(-1)!, /position = "77x0".*mirror = "none"/)
 	} finally {
-		t.restore()
+		fixture.restore()
 	}
 })
 
-test("a snapshot is dropped once its monitor disappears after a failed unmirror", async () => {
+test("a snapshot is dropped once its monitor disappears after a failed unmirror", async (t) => {
 	const panel = monitor("eDP-1")
 	const external = monitor("DP-1", { x: 1920 })
-	const t = await mirroring({ monitors: [panel, external] })
+	const fixture = await display_mirroring_fixture(t, {
+		monitors: [panel, external],
+	})
 	try {
-		await t.click("DP-1")
-		t.state.monitors = [panel, { ...external, x: 0, mirrorOf: "eDP-1" }]
-		t.state.write = async (command) =>
+		await fixture.click("DP-1")
+		fixture.state.monitors = [panel, { ...external, x: 0, mirrorOf: "eDP-1" }]
+		fixture.state.write = async (command) =>
 			command.includes('mirror = "none"') ? "unmirror refused" : "ok"
-		await t.click("DP-1")
-		t.state.write = async () => "ok"
-		t.state.monitors = [panel, monitor("DP-1", { disabled: true })]
-		t.handlers.get("monitor-removed")!()
+		await fixture.click("DP-1")
+
+		fixture.state.write = async () => "ok"
+		fixture.state.monitors = [panel, monitor("DP-1", { disabled: true })]
+		fixture.handlers.get("monitor-removed")!()
 		await tick()
-		t.state.monitors = [panel, monitor("DP-1", { x: 77, mirrorOf: "eDP-1" })]
-		t.handlers.get("monitor-added")!()
+		fixture.state.monitors = [
+			panel,
+			monitor("DP-1", { x: 77, mirrorOf: "eDP-1" }),
+		]
+		fixture.handlers.get("monitor-added")!()
 		await tick()
-		await t.click("DP-1")
-		assert.match(t.messages.at(-1)!, /position = "77x0".*mirror = "none"/)
+		await fixture.click("DP-1")
+		assert.match(fixture.messages.at(-1)!, /position = "77x0".*mirror = "none"/)
 	} finally {
-		t.restore()
+		fixture.restore()
 	}
 })
 
-test("snapshots survive a remount and only the open menu refreshes", async () => {
-	const t = await mirroring({ opened: "" })
+test("snapshots survive a remount and only the open menu refreshes", async (t) => {
+	const fixture = await display_mirroring_fixture(t, { opened: "" })
 	try {
-		assert.deepEqual(t.reads, [])
-		t.open("wifi-selector")
+		assert.deepEqual(fixture.reads, [])
+
+		fixture.open("wifi-selector")
 		await tick()
-		assert.deepEqual(t.reads, [])
-		t.open("mirror-selector")
+		assert.deepEqual(fixture.reads, [])
+
+		fixture.open("mirror-selector")
 		await tick()
-		assert.equal(t.reads.length, 1)
-		await t.click("DP-1")
-		t.cleanups.shift()!()
-		assert.equal(t.handlers.size, 0)
-		assert.equal(t.subscribers.length, 0)
-		const reads = t.reads.length
-		t.open("mirror-selector")
+		assert.equal(fixture.reads.length, 1)
+
+		await fixture.click("DP-1")
+		fixture.dispose()
+		assert.equal(fixture.handlers.size, 0)
+
+		const reads = fixture.reads.length
+		fixture.open("wifi-selector")
+		fixture.open("mirror-selector")
 		await tick()
-		assert.equal(t.reads.length, reads)
-		await t.remount()
-		t.state.monitors = [
+		assert.equal(fixture.reads.length, reads)
+
+		await fixture.remount()
+		fixture.state.monitors = [
 			monitor("eDP-1"),
 			monitor("DP-1", { x: 5, mirrorOf: "eDP-1" }),
 		]
-		t.handlers.get("monitor-added")!()
+		fixture.handlers.get("monitor-added")!()
 		await tick()
-		await t.click("DP-1")
-		assert.match(t.messages.at(-1)!, /position = "1920x0".*mirror = "none"/)
+		await fixture.click("DP-1")
+		assert.match(
+			fixture.messages.at(-1)!,
+			/position = "1920x0".*mirror = "none"/,
+		)
 	} finally {
-		t.restore()
+		fixture.restore()
 	}
 })
 
-test("only the latest monitor read updates the list", async () => {
-	const t = await mirroring()
+test("only the latest monitor read updates the list", async (t) => {
+	const fixture = await display_mirroring_fixture(t)
 	try {
 		const pending: ((value: string) => void)[] = []
-		t.state.read = () => new Promise((resolve) => pending.push(resolve))
-		t.handlers.get("monitor-added")!()
-		t.handlers.get("monitor-removed")!()
+		fixture.state.read = () => new Promise((resolve) => pending.push(resolve))
+		fixture.handlers.get("monitor-added")!()
+		fixture.handlers.get("monitor-removed")!()
 		pending[1](
 			JSON.stringify([monitor("eDP-1"), monitor("HDMI-A-1", { x: 1 })]),
 		)
 		await tick()
+
 		pending[0](JSON.stringify([monitor("eDP-1"), monitor("DP-9")]))
 		await tick()
-		assert.deepEqual(t.labels(), ["External (HDMI-A-1) "])
-		t.cleanups.shift()!()
-		t.handlers.clear()
+		assert.deepEqual(fixture.labels(), ["External (HDMI-A-1) "])
+
+		fixture.dispose()
 	} finally {
-		t.restore()
+		fixture.restore()
 	}
 })
 
-test("toggle opens the mirror menu and entries scale their icon", async () => {
-	const t = await mirroring({ scale: 150 })
+test("toggle opens the mirror menu and entries scale their icon", async (t) => {
+	const fixture = await display_mirroring_fixture(t, {
+		scale: 150,
+		opened: "",
+	})
+	const toggle_root = mount(() => fixture.DisplayMirroring.Toggle())
 	try {
-		const toggle = t.DisplayMirroring.Toggle()
-		assert.equal(toggle.props.connection(), true)
-		toggle.props.onToggle()
-		assert.equal(toggle.props.connection(), false)
-		const image = nodes(t.buttons()[0]).find((node) => node.type === "image")
-		assert.equal(image.props.pixelSize(), 24)
+		const toggle = toggle_root.tree
+		assert.equal(toggle.props.active(), false)
+		toggle.props.on_toggle()
+		await tick()
+		assert.equal(fixture.opened.peek(), "mirror-selector")
+		assert.equal(toggle.props.active(), true)
+		assert.deepEqual(fixture.labels(), ["External (DP-1) "])
+		toggle.props.on_toggle()
+		assert.equal(fixture.opened.peek(), "")
+		assert.equal(toggle.props.active(), false)
+		const image = nodes(fixture.buttons()[0]).find(
+			(node) => node.type === "image",
+		)
+		assert.equal(image.pixelSize, 24)
 		assert.equal(image.props.iconName, icons.default.ui.projector)
 	} finally {
-		t.restore()
+		toggle_root.dispose()
+		fixture.restore()
 	}
 })
 
-test("a click that finishes after unmount does not update the list", async () => {
-	const t = await mirroring()
+test("a click that finishes after unmount preserves the saved monitor position", async (t) => {
+	const fixture = await display_mirroring_fixture(t)
 	try {
 		let release: () => void = () => {}
-		const read = t.state.read
-		t.state.read = () => {
+		const read = fixture.state.read
+		fixture.state.read = () => {
 			const reply = read()
 			return new Promise((resolve) => {
 				release = () => resolve(reply)
 			})
 		}
-		t.buttons()[0].props.onClicked()
+
+		fixture.buttons()[0].emit("clicked")
 		await tick()
-		t.cleanups.shift()!()
-		t.state.read = read
-		t.state.monitors = [monitor("eDP-1"), monitor("HDMI-A-1")]
+
+		fixture.dispose()
+		fixture.state.read = read
+		fixture.state.monitors = [monitor("eDP-1"), monitor("HDMI-A-1")]
 		release()
 		await tick()
 		await tick()
-		assert.equal(t.messages.length, 1)
-		assert.deepEqual(t.labels(), ["External (DP-1) "])
+		assert.equal(fixture.messages.length, 1)
+		assert.deepEqual(fixture.labels(), ["External (DP-1) "])
+
+		fixture.state.monitors = [
+			monitor("eDP-1"),
+			monitor("DP-1", { x: 5, mirrorOf: "eDP-1" }),
+		]
+		await fixture.remount()
+		await fixture.click("DP-1")
+		assert.match(
+			fixture.messages.at(-1)!,
+			/position = "1920x0".*mirror = "none"/,
+		)
 	} finally {
-		t.restore()
+		fixture.restore()
+	}
+})
+
+test("connector reuse cannot restore the previous output's identity", async (t) => {
+	const fixture = await display_mirroring_fixture(t)
+	try {
+		await fixture.click("DP-1")
+		fixture.state.monitors = [
+			monitor("eDP-1"),
+			monitor("DP-1", {
+				description: "Replacement",
+				model: "New",
+				x: 77,
+				mirrorOf: "eDP-1",
+			}),
+		]
+		await fixture.click("DP-1")
+		assert.match(fixture.messages.at(-1)!, /Replacement.*position = "77x0"/)
+	} finally {
+		fixture.restore()
 	}
 })

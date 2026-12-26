@@ -1,21 +1,24 @@
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { SourceTextModule, SyntheticModule, type Context } from "node:vm"
+
 import ts from "./typescript.ts"
 import * as icons from "../lib/icons.ts"
+import * as colors from "../lib/colors.ts"
 import * as json from "../lib/json.ts"
 import * as lua from "../lib/lua.ts"
-import * as pixels from "../lib/pixels.ts"
+import * as clamp_unit from "../lib/clamp_unit.ts"
 import * as text from "../lib/text.ts"
 import * as result from "../lib/result.ts"
 
 type module_exports = Record<string, unknown>
 
 const pure_modules: Record<string, module_exports> = {
+	"$lib/colors": colors,
 	"$lib/icons": icons,
 	"$lib/json": json,
 	"$lib/lua": lua,
-	"$lib/pixels": pixels,
+	"$lib/clamp_unit": clamp_unit,
 	"$lib/result": result,
 	"$lib/text": text,
 }
@@ -52,6 +55,7 @@ export async function load_module(
 			{ context },
 		)
 	})
+
 	await module.evaluate()
 	return module.namespace as Record<string, any>
 }

@@ -1,7 +1,8 @@
 import { Gtk } from "ags/gtk4"
-import { FCProps } from "ags"
+import type { FCProps } from "ags"
 
-import { type maybe_accessor } from "$lib/ui"
+import type { maybe_accessor } from "$lib/gtk"
+
 import { scaled } from "$shell/options"
 
 const { CENTER } = Gtk.Align
@@ -10,16 +11,16 @@ const { VERTICAL } = Gtk.Orientation
 type placeholder_props = FCProps<
 	Gtk.Box,
 	{
-		iconName?: maybe_accessor<string>
-		iconSize?: maybe_accessor<number>
+		icon_name?: maybe_accessor<string>
+		icon_size?: maybe_accessor<number>
 		label?: maybe_accessor<string>
 		visible?: maybe_accessor<boolean>
 	}
 >
 
 export function Placeholder({
-	iconName: icon_name,
-	iconSize: icon_size,
+	icon_name,
+	icon_size,
 	label,
 	visible,
 }: placeholder_props) {

@@ -1,16 +1,18 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import {
+	copyFileSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
-	readFileSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs"
-import { tmpdir } from "node:os"
+import { tmpdir, userInfo } from "node:os"
 import { join } from "node:path"
-import test from "node:test"
+import test, { type TestContext } from "node:test"
 import { fileURLToPath } from "node:url"
+
 import { load_module } from "../load_module.ts"
 import {
 	tick,
@@ -24,7 +26,17 @@ function app(entry, name) {
 	return { get_entry: () => entry, get_name: () => name }
 }
 
-async function service_fixture(catalog, variants, { failed_watches = 0 } = {}) {
+async function service_fixture(
+	catalog,
+	variants,
+	{
+		failed_watches = 0,
+		parse,
+	}: {
+		failed_watches?: number
+		parse?: (type: string, text: string) => string[]
+	} = {},
+) {
 	const commands: unknown[] = []
 	const reads: {
 		resolve: (value: string) => void
@@ -33,13 +45,13 @@ async function service_fixture(catalog, variants, { failed_watches = 0 } = {}) {
 	const timeouts: { delay: number; callback: () => void }[] = []
 	let on_exit
 	const notifications: string[] = []
-	const parsed: string[] = []
 	let on_catalog_change
 	let on_favorites_change
 	let on_idle
 	const apps = { list: catalog, cached: catalog, reloads: 0 }
 	const shutdown_handlers: (() => void)[] = []
 	let kills = 0
+
 	const imports = {
 		"ags/gobject": gobject_stub((name) => notifications.push(name)),
 		"ags/process": {
@@ -47,10 +59,10 @@ async function service_fixture(catalog, variants, { failed_watches = 0 } = {}) {
 				commands.push(args)
 				return new Promise((resolve, reject) => reads.push({ resolve, reject }))
 			},
-			Process: class {},
 			subprocess: (args, callback) => {
 				commands.push(args)
 				if (failed_watches-- > 0) throw new Error("dconf missing")
+
 				on_favorites_change = callback
 				return {
 					connect: (_signal, callback) => {
@@ -68,6 +80,7 @@ async function service_fixture(catalog, variants, { failed_watches = 0 } = {}) {
 			},
 		},
 		"$lib/time": {
+			retry_delay_ms: (failures: number) => 5000 * 3 ** failures,
 			idle: (callback) => {
 				on_idle = callback
 				return { cancel() {} }
@@ -84,6 +97,7 @@ async function service_fixture(catalog, variants, { failed_watches = 0 } = {}) {
 					get list() {
 						return apps.cached
 					}
+
 					reload() {
 						apps.cached = apps.list
 						apps.reloads++
@@ -107,13 +121,16 @@ async function service_fixture(catalog, variants, { failed_watches = 0 } = {}) {
 		"gi://GLib": {
 			default: {
 				VariantType: class {
+					signature: string
+
 					constructor(type) {
-						assert.equal(type, "as")
+						this.signature = type
+						if (!parse) assert.equal(type, "as")
 					}
 				},
 				Variant: {
-					parse: (_type, raw) => {
-						parsed.push(raw)
+					parse: (type, raw) => {
+						if (parse) return { get_strv: () => parse(type.signature, raw) }
 						if (!variants.has(raw)) throw new Error(`Invalid GVariant: ${raw}`)
 						return { get_strv: () => variants.get(raw) }
 					},
@@ -121,13 +138,16 @@ async function service_fixture(catalog, variants, { failed_watches = 0 } = {}) {
 			},
 		},
 	}
-	const { applications } = await load_module("service/apps.ts", imports)
+
+	const { applications } = await load_module(
+		"service/application_catalog.ts",
+		imports,
+	)
 	return {
 		service: applications,
 		commands,
 		reads,
 		notifications,
-		parsed,
 		async read(raw) {
 			assert.ok(reads.length)
 			reads.shift()!.resolve(raw)
@@ -155,7 +175,7 @@ async function service_fixture(catalog, variants, { failed_watches = 0 } = {}) {
 	}
 }
 
-test("resolves legacy names and extensionless IDs alongside canonical IDs in dconf order", async () => {
+test("the catalog resolves legacy names and extensionless IDs alongside canonical IDs in dconf order", async () => {
 	const steam = app("com.valvesoftware.Steam.desktop", "Steam")
 	const spotify = app("spotify.desktop", "Spotify")
 	const vesktop = app("dev.vencord.Vesktop.desktop", "Vesktop")
@@ -164,6 +184,7 @@ test("resolves legacy names and extensionless IDs alongside canonical IDs in dco
 	const legacy = "['Steam', 'Spotify', 'Vesktop', 'Krita', 'Blender']"
 	const raw =
 		"['Steam', 'SPOTIFY.DESKTOP', 'dev.vencord.Vesktop', 'Krita.DESKTOP', 'ORG.BLENDER.BLENDER.DESKTOP', 'missing']"
+
 	const fixture = await service_fixture(
 		[blender, krita, vesktop, spotify, steam],
 		new Map([
@@ -183,6 +204,7 @@ test("resolves legacy names and extensionless IDs alongside canonical IDs in dco
 	)
 	assert.deepEqual(fixture.service.favorites, [])
 	assert.equal(fixture.service.list.length, 5)
+
 	await fixture.read(legacy)
 	assert.deepEqual(fixture.service.favorites, [
 		steam,
@@ -191,6 +213,7 @@ test("resolves legacy names and extensionless IDs alongside canonical IDs in dco
 		krita,
 		blender,
 	])
+
 	fixture.watch()
 	await fixture.read(raw)
 	assert.deepEqual(fixture.service.favorites, [
@@ -201,6 +224,7 @@ test("resolves legacy names and extensionless IDs alongside canonical IDs in dco
 		blender,
 	])
 	assert.deepEqual(fixture.notifications, ["favorites", "favorites"])
+
 	const before = fixture.commands.length
 	assert.equal(fixture.service.favorites, fixture.service.favorites)
 	assert.equal(fixture.commands.length, before)
@@ -211,7 +235,7 @@ test("resolves legacy names and extensionless IDs alongside canonical IDs in dco
 	])
 })
 
-test("prefers full IDs, then extensionless IDs, then exact names without fuzzy fallback", async () => {
+test("the catalog prefers full IDs, then extensionless IDs, then exact names without fuzzy fallback", async () => {
 	const full = app("Steam.desktop", "Other")
 	const short = app("Other.desktop", "Steam.desktop")
 	const named = app("third.desktop", "Other")
@@ -232,7 +256,7 @@ test("prefers full IDs, then extensionless IDs, then exact names without fuzzy f
 	assert.deepEqual(fixture.service.favorites, [full, short, first_name])
 })
 
-test("deduplicates aliases and uses the first catalog match for colliding IDs", async () => {
+test("the catalog deduplicates aliases and uses the first catalog match for colliding IDs", async () => {
 	const first = app("foo.desktop", "Foo")
 	const second = app("FOO.DESKTOP", "Alternate")
 	const raw = "['foo', 'FOO.DESKTOP', 'Alternate', 'Foo', 'foo.desktop']"
@@ -244,7 +268,7 @@ test("deduplicates aliases and uses the first catalog match for colliding IDs", 
 	assert.deepEqual(fixture.service.favorites, [first])
 })
 
-test("remaps the last valid snapshot when the catalog changes", async () => {
+test("the catalog remaps the last valid snapshot when the catalog changes", async () => {
 	const old_app = app("foo.desktop", "Foo")
 	const new_app = app("foo.desktop", "Foo")
 	const added = app("bar.desktop", "Bar")
@@ -255,13 +279,14 @@ test("remaps the last valid snapshot when the catalog changes", async () => {
 	)
 	await fixture.read(raw)
 	assert.deepEqual(fixture.service.favorites, [old_app])
+
 	fixture.change_catalog([new_app, added])
 	assert.deepEqual(fixture.service.favorites, [new_app, added])
 	assert.deepEqual(fixture.notifications, ["favorites", "favorites", "list"])
 	assert.equal(fixture.commands.length, 2)
 })
 
-test("reloads the cached catalog on installs and removals without restarting", async () => {
+test("the catalog reloads the cached catalog on installs and removals without restarting", async () => {
 	const existing = app("foo.desktop", "Foo")
 	const installed = app("org.example.Installed.desktop", "Installed")
 	const fixture = await service_fixture([existing], new Map([["[]", []]]))
@@ -269,6 +294,7 @@ test("reloads the cached catalog on installs and removals without restarting", a
 	fixture.change_catalog([existing, installed])
 	assert.deepEqual(fixture.service.list, [existing, installed])
 	assert.equal(fixture.reloads, 1)
+
 	fixture.change_catalog([installed])
 	assert.deepEqual(fixture.service.list, [installed])
 	assert.equal(fixture.reloads, 2)
@@ -281,9 +307,21 @@ test("reloads the cached catalog on installs and removals without restarting", a
 	])
 })
 
+const username = userInfo().username
+const profile_apps = [
+	"/nix/var/nix/profiles/system/sw/share/applications",
+	`/nix/var/nix/profiles/per-user/${username}/profile/share/applications`,
+	`/etc/profiles/per-user/${username}/share/applications`,
+].filter(existsSync)
+
 test(
 	"native catalog observes desktop files and Flatpak-style exports without restarting",
-	{ skip: !available("gjs") || !available("ags") },
+	{
+		skip:
+			!available("gjs") ||
+			!available("ags") ||
+			(profile_apps.length > 0 && !available("bwrap")),
+	},
 	() => {
 		const root = fileURLToPath(new URL("../../", import.meta.url))
 		const stage = mkdtempSync(join(tmpdir(), "ags-app-catalog-"))
@@ -292,21 +330,32 @@ test(
 			const system_data = join(stage, "flatpak/exports/share")
 			mkdirSync(user_apps, { recursive: true })
 			mkdirSync(join(system_data, "applications"), { recursive: true })
-			const source = readFileSync(join(root, "service/apps.ts"), "utf8")
-				.replace(
-					'import app from "$lib/app"',
-					"let shutdown; const app = { connect: (_signal, callback) => { shutdown = callback } }",
-				)
-				.replace(
-					'import { execAsync, Process, subprocess } from "ags/process"',
-					`const execAsync = async () => "['org.example.Installed.desktop', 'org.example.Flatpak.desktop']"
-const subprocess = () => ({ connect() {}, kill() {} })`,
-				)
+
+			copyFileSync(
+				join(root, "service/application_catalog.ts"),
+				join(stage, "application_catalog.ts"),
+			)
+			const fake_app = join(stage, "fixture_app.ts")
+			const fake_process = join(stage, "fixture_process.ts")
+			writeFileSync(
+				fake_app,
+				`export let shutdown
+export default { connect: (_signal, callback) => { shutdown = callback } }`,
+			)
+			writeFileSync(
+				fake_process,
+				`export const execAsync = async () => "['org.example.Installed.desktop', 'org.example.Flatpak.desktop']"
+export const subprocess = () => ({ connect() {}, kill() {} })`,
+			)
 			const entry = join(stage, "catalog.ts")
 			const output = join(stage, "catalog")
 			writeFileSync(
 				entry,
-				`${source}
+				`import GLib from "gi://GLib"
+import Gio from "gi://Gio"
+import { applications } from "./application_catalog.ts"
+import { shutdown } from "./fixture_app.ts"
+
 function check(condition, message) { if (!condition) throw new Error(message) }
 async function change(action, expected) {
 	await new Promise((resolve, reject) => {
@@ -343,21 +392,51 @@ shutdown()
 print('native catalog installs and removals passed')
 `,
 			)
+
 			const bundle = spawnSync(
 				"ags",
-				["bundle", entry, output, "-g", "4", "-r", root],
+				[
+					"bundle",
+					entry,
+					output,
+					"-g",
+					"4",
+					"-r",
+					root,
+					"--alias",
+					`$lib/app=${fake_app}`,
+					"--alias",
+					`ags/process=${fake_process}`,
+				],
 				{
 					encoding: "utf8",
 					timeout: 60000,
 				},
 			)
 			assert.equal(bundle.status, 0, bundle.stderr || bundle.stdout)
-			const run = spawnSync(output, [], {
+
+			const isolated = profile_apps.length
+				? [
+						"bwrap",
+						"--ro-bind",
+						"/",
+						"/",
+						"--bind",
+						stage,
+						stage,
+						...profile_apps.flatMap((path) => ["--tmpfs", path]),
+						output,
+					]
+				: [output]
+			const run = spawnSync(isolated[0], isolated.slice(1), {
 				encoding: "utf8",
 				timeout: 20000,
 				env: {
 					...process.env,
+					TMPDIR: stage,
 					HOME: stage,
+					XDG_CONFIG_HOME: join(stage, "config"),
+					XDG_CONFIG_DIRS: join(stage, "config"),
 					XDG_DATA_HOME: join(stage, "data"),
 					XDG_DATA_DIRS: system_data,
 					XDG_CACHE_HOME: join(stage, "cache"),
@@ -365,7 +444,11 @@ print('native catalog installs and removals passed')
 				},
 			})
 			assert.equal(run.status, 0, run.stderr || run.error?.message)
-			assert.match(run.stdout, /native catalog installs and removals passed/)
+			assert.match(
+				run.stdout,
+				/native catalog installs and removals passed/,
+				run.stderr,
+			)
 			assert.doesNotMatch(run.stderr, /CRITICAL|WARNING/)
 		} finally {
 			rmSync(stage, { recursive: true, force: true })
@@ -373,27 +456,44 @@ print('native catalog installs and removals passed')
 	},
 )
 
-test("parses empty defaults, typed empty arrays, and escaped strings via GVariant", async () => {
-	const quoted = app("quoted.desktop", "It's Krita")
-	const raw = '["It\'s Krita"]'
-	const fixture = await service_fixture(
-		[quoted],
-		new Map([
-			["[]", []],
-			["@as []", []],
-			[raw, ["It's Krita"]],
-		]),
-	)
-	await fixture.read("")
-	fixture.watch()
-	await fixture.read("@as []")
-	fixture.watch()
-	await fixture.read(raw)
-	assert.deepEqual(fixture.parsed, ["[]", "@as []", raw])
-	assert.deepEqual(fixture.service.favorites, [quoted])
-})
+test(
+	"the catalog parses empty defaults, typed empty arrays, and escaped strings via GVariant",
+	{ skip: !available("gjs") },
+	async () => {
+		const quoted = app("quoted.desktop", "It's Krita")
+		const raw = '["It\'s Krita"]'
+		const parse = (type: string, text: string) => {
+			const code = `const GLib = imports.gi.GLib;
+const names = GLib.Variant.parse(new GLib.VariantType(ARGV[0]), ARGV[1], null, null).get_strv();
+print(JSON.stringify(names))`
+			const run = spawnSync("gjs", ["-c", code, type, text], {
+				encoding: "utf8",
+				timeout: 5000,
+			})
+			assert.equal(run.status, 0, run.stderr || run.error?.message)
+			return JSON.parse(run.stdout)
+		}
+		const fixture = await service_fixture([quoted], new Map(), { parse })
+		await fixture.read("")
+		assert.deepEqual(fixture.service.favorites, [])
+		assert.deepEqual(fixture.notifications, ["favorites"])
 
-test("invalid GVariant leaves favorites and snapshot intact and can be retried", async () => {
+		fixture.watch()
+		await fixture.read("@as []")
+		assert.deepEqual(fixture.service.favorites, [])
+		assert.deepEqual(fixture.notifications, ["favorites", "favorites"])
+		fixture.watch()
+		await fixture.read(raw)
+		assert.deepEqual(fixture.service.favorites, [quoted])
+		assert.deepEqual(fixture.notifications, [
+			"favorites",
+			"favorites",
+			"favorites",
+		])
+	},
+)
+
+test("invalid GVariant leaves favorites and snapshot intact and can be retried", async (t) => {
 	const old_app = app("foo.desktop", "Foo")
 	const new_app = app("bar.desktop", "Bar")
 	const valid = "['Foo']"
@@ -401,26 +501,29 @@ test("invalid GVariant leaves favorites and snapshot intact and can be retried",
 	const variants = new Map([[valid, ["Foo"]]])
 	const fixture = await service_fixture([old_app, new_app], variants)
 	await fixture.read(valid)
+
 	const errors: string[][] = []
-	const original_error = console.error
-	console.error = (...args) => errors.push(args)
+	const error_mock = t.mock.method(console, "error", (...args) =>
+		errors.push(args),
+	)
 	try {
 		fixture.watch()
 		await fixture.read(invalid)
 	} finally {
-		console.error = original_error
+		error_mock.mock.restore()
 	}
 	assert.equal(errors.length, 1)
 	assert.match(errors[0][0], /Failed to read favorite apps/)
 	assert.deepEqual(fixture.service.favorites, [old_app])
-	fixture.change_catalog([app("foo.desktop", "Foo"), new_app])
-	assert.equal(fixture.service.favorites[0].get_entry(), "foo.desktop")
-	assert.equal(fixture.parsed.at(-1), valid)
+
+	const remapped = app("foo.desktop", "Foo")
+	fixture.change_catalog([remapped, new_app])
+	assert.deepEqual(fixture.service.favorites, [remapped])
+
 	variants.set(invalid, ["Bar"])
 	fixture.watch()
 	await fixture.read(invalid)
 	assert.deepEqual(fixture.service.favorites, [new_app])
-	assert.deepEqual(fixture.parsed, [valid, invalid, valid, invalid])
 })
 
 test("shell shutdown kills the dconf watch exactly once", async () => {
@@ -432,25 +535,27 @@ test("shell shutdown kills the dconf watch exactly once", async () => {
 	assert.equal(fixture.kills, 1)
 })
 
-async function capture_errors(run: () => Promise<void> | void) {
+async function capture_errors(t: TestContext, run: () => Promise<void> | void) {
 	const errors: unknown[][] = []
-	const original_error = console.error
-	console.error = (...args) => errors.push(args)
+	const error_mock = t.mock.method(console, "error", (...args) =>
+		errors.push(args),
+	)
 	try {
 		await run()
 	} finally {
-		console.error = original_error
+		error_mock.mock.restore()
 	}
 	return errors
 }
 
-test("a failed favorites read is logged and keeps the previous favorites", async () => {
+test("a failed favorites read is logged and keeps the previous favorites", async (t) => {
 	const kept = app("foo.desktop", "Foo")
 	const raw = "['Foo']"
 	const fixture = await service_fixture([kept], new Map([[raw, ["Foo"]]]))
 	await fixture.read(raw)
+
 	const failure = new Error("dconf failed")
-	const errors = await capture_errors(async () => {
+	const errors = await capture_errors(t, async () => {
 		fixture.watch()
 		await fixture.fail(failure)
 	})
@@ -470,6 +575,7 @@ test("a stale favorites read is ignored once a newer read started", async () => 
 			["['Bar']", ["Bar"]],
 		]),
 	)
+
 	fixture.watch()
 	const [stale, fresh] = fixture.reads.splice(0)
 	fresh.resolve("['Bar']")
@@ -479,9 +585,9 @@ test("a stale favorites read is ignored once a newer read started", async () => 
 	assert.deepEqual(fixture.notifications, ["favorites"])
 })
 
-test("a watch that cannot start or exits is logged and retried with backoff", async () => {
+test("a watch that cannot start or exits is logged and retried with backoff", async (t) => {
 	let fixture
-	const errors = await capture_errors(async () => {
+	const errors = await capture_errors(t, async () => {
 		fixture = await service_fixture([], new Map(), { failed_watches: 1 })
 	})
 	assert.equal(errors.length, 1)
@@ -491,14 +597,17 @@ test("a watch that cannot start or exits is logged and retried with backoff", as
 		fixture.timeouts.map((timer) => timer.delay),
 		[5000],
 	)
+
 	fixture.timeouts[0].callback()
 	assert.equal(fixture.commands.filter((args) => args[1] === "watch").length, 2)
 	assert.equal(fixture.commands.filter((args) => args[1] === "read").length, 2)
-	const exited = await capture_errors(() => fixture.exit(1, false))
+
+	const exited = await capture_errors(t, () => fixture.exit(1, false))
 	assert.deepEqual(exited, [
 		["applications.favorites_watch: Dconf watch exited with status 1"],
 	])
-	const signaled = await capture_errors(() => fixture.exit(9, true))
+
+	const signaled = await capture_errors(t, () => fixture.exit(9, true))
 	assert.deepEqual(signaled, [
 		["applications.favorites_watch: Dconf watch exited with signal 9"],
 	])
@@ -506,6 +615,7 @@ test("a watch that cannot start or exits is logged and retried with backoff", as
 		fixture.timeouts.map((timer) => timer.delay),
 		[5000, 15000],
 	)
+
 	fixture.shutdown()
-	assert.deepEqual(await capture_errors(() => fixture.exit(1, false)), [])
+	assert.deepEqual(await capture_errors(t, () => fixture.exit(1, false)), [])
 })

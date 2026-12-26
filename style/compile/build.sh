@@ -5,7 +5,10 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 index=$(mktemp "$root/style/.widgets.XXXXXXXX.tmp")
 css=$(mktemp "$root/style/compile/.main.XXXXXXXX.css")
 list=$(mktemp "$root/style/.widget-files.XXXXXXXX.tmp")
-trap 'rm -f -- "$index" "$css" "$list"' EXIT
+cleanup() {
+  rm -f -- "$index" "$css" "$list"
+}
+trap cleanup EXIT
 
 : >"$index"
 find "$root/widget" -name '*.scss' -type f -print0 | LC_ALL=C sort -z >"$list"

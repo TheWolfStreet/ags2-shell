@@ -1,14 +1,17 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import type { grid_metrics } from "../../widget/Desktop/grid_geometry.ts"
 import {
+	type grid_metrics,
 	expand_grid_metrics,
 	find_paths_intersecting_rectangle,
-	get_grid_metrics,
+	desktop_cell_of,
+	free_slots_near,
+	grid_metrics_of,
 	move_paths_to_grid,
 	move_paths_to_slot,
 	nearest_slot_index_for_point,
+	normalize_rectangle,
 	reconcile_grid_positions,
 	remap_slots_across_columns,
 	tab_order_target,
@@ -59,6 +62,7 @@ test("single-icon moves swap with occupants without losing either position", () 
 		{ paths: ["one"], anchor_path: "one", target_slot: 1 },
 	)
 	assert.deepEqual(positions, { one: 1, two: 0 })
+
 	const remapped = remap_slots_across_columns(positions, 2, 1, 2)
 	assert.deepEqual(reconcile_grid_positions(files, remapped, 2, 1), {
 		one: 0,
@@ -85,11 +89,11 @@ test("Tab walks icons in slot order, wraps, and Shift+Tab walks back", () => {
 
 test("grid metrics split free space around square cells and floor the padding", () => {
 	assert.deepEqual(
-		get_grid_metrics(
+		grid_metrics_of(
 			1920,
 			1080,
 			{ left: 0, right: 0, top: 40, bottom: 0 },
-			110,
+			{ width: 110, height: 110 },
 			1,
 		),
 		{
@@ -99,16 +103,16 @@ test("grid metrics split free space around square cells and floor the padding", 
 			columns: 17,
 			offset_x: 16,
 			offset_y: 52,
-			padding_right: 17,
 			padding_bottom: 29,
 		},
 	)
+
 	assert.deepEqual(
-		get_grid_metrics(
+		grid_metrics_of(
 			500,
 			300,
 			{ left: 10.7, right: -5, top: 3.2, bottom: 0 },
-			100,
+			{ width: 100, height: 100 },
 			2,
 		),
 		{
@@ -118,18 +122,62 @@ test("grid metrics split free space around square cells and floor the padding", 
 			columns: 4,
 			offset_x: 35,
 			offset_y: 27,
-			padding_right: 25,
 			padding_bottom: 53,
 		},
 	)
 })
 
-test("points outside the grid clamp to the nearest edge slot", () => {
-	const metrics = get_grid_metrics(
+test("cells grow taller than wide only when two label lines need it", () => {
+	assert.deepEqual(desktop_cell_of("medium", 1, 11), {
+		width: 110,
+		height: 118,
+	})
+	assert.deepEqual(desktop_cell_of("large", 1, 11), { width: 140, height: 140 })
+	assert.deepEqual(desktop_cell_of("medium", 2, 11), {
+		width: 220,
+		height: 235,
+	})
+
+	const metrics = grid_metrics_of(
 		1920,
 		1080,
 		{ left: 0, right: 0, top: 40, bottom: 0 },
-		110,
+		desktop_cell_of("medium", 1, 11),
+		1,
+	)
+	assert.equal(metrics.cell_width, 111)
+	assert.equal(metrics.cell_height, 118)
+	assert.equal(metrics.columns, 17)
+	assert.equal(metrics.rows, 8)
+})
+
+test("free slots are ranked by their distance from the pointer", () => {
+	const metrics = {
+		cell_width: 100,
+		cell_height: 100,
+		rows: 3,
+		columns: 3,
+		offset_x: 0,
+		offset_y: 0,
+		padding_bottom: 0,
+	}
+	assert.deepEqual(
+		free_slots_near({ x: 199, y: 199 }, 1, [4, 5, 7], metrics),
+		[8],
+	)
+	assert.deepEqual(free_slots_near({ x: 50, y: 50 }, 3, [], metrics), [0, 1, 3])
+	assert.deepEqual(
+		free_slots_near({ x: 50, y: 50 }, 5, [0, 1, 2, 3, 4, 5], metrics),
+		[6, 7, 8],
+	)
+})
+
+test("points outside the grid clamp to the nearest edge slot", () => {
+	const metrics = grid_metrics_of(
+		1920,
+		1080,
+		{ left: 0, right: 0, top: 40, bottom: 0 },
+		{ width: 110, height: 110 },
 		1,
 	)
 	assert.equal(nearest_slot_index_for_point(-500, -500, metrics), 0)
@@ -138,26 +186,26 @@ test("points outside the grid clamp to the nearest edge slot", () => {
 })
 
 test("rubber band selection returns intersecting icons in slot order", () => {
-	const grid = {
+	const metrics = {
 		cell_width: 10,
 		cell_height: 10,
 		rows: 2,
 		columns: 3,
 		offset_x: 0,
 		offset_y: 0,
-		padding_right: 0,
 		padding_bottom: 0,
 	}
 	const files = [{ path: "a" }, { path: "b" }, { path: "c" }]
 	assert.deepEqual(
+		normalize_rectangle({ x: 25, y: 15, width: -13, height: -12 }),
+		{ x: 12, y: 3, width: 13, height: 12 },
+	)
+	assert.deepEqual(
 		find_paths_intersecting_rectangle(
 			files,
 			{ a: 5, b: 0, c: 1 },
-			grid,
-			25,
-			15,
-			12,
-			3,
+			metrics,
+			normalize_rectangle({ x: 25, y: 15, width: -13, height: -12 }),
 		),
 		["c", "a"],
 	)
@@ -168,9 +216,11 @@ test("reconciliation fills columns first and drops stale, duplicate and out-of-r
 	assert.deepEqual(reconcile_grid_positions(five, {}, 5, 2), {
 		a: 0,
 		b: 2,
-		c: 1,
-		d: 3,
+		c: 4,
+		d: 1,
+		e: 3,
 	})
+
 	const three = [{ path: "a" }, { path: "b" }, { path: "c" }]
 	assert.deepEqual(
 		reconcile_grid_positions(three, { a: 1, b: 1, c: 9, gone: 0 }, 6, 3),

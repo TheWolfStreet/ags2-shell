@@ -1,20 +1,10 @@
 @use "../../../../style/base" as *;
 
+$launch-icon-shadow: 2px 2px var(--primary-bg);
+
 window#launcher {
 	box.launcher {
 		@extend %floating;
-
-		* {
-			--padding: inherit;
-			--spacing: inherit;
-			--radius: inherit;
-			--border-width: inherit;
-			--font-size: inherit;
-			--icon-size: inherit;
-			--popover-padding: inherit;
-			--popover-radius: inherit;
-			--scale: inherit;
-		}
 
 		box.quicklaunch {
 			@include spacing;
@@ -33,7 +23,7 @@ window#launcher {
 					outline: none;
 
 					image {
-						-gtk-icon-shadow: 2px 2px var(--primary-bg);
+						-gtk-icon-shadow: $launch-icon-shadow;
 					}
 				}
 			}
@@ -44,16 +34,13 @@ window#launcher {
 
 			> text {
 				> placeholder {
-					color: color-mix(in srgb, var(--fg) 60%, transparent);
+					color: fg-alpha(60%);
 					opacity: 1;
 				}
 			}
 
 			> image {
-				all: unset;
-				color: color-mix(in srgb, var(--fg) 60%, transparent);
-				-gtk-icon-size: var(--icon-size);
-				margin-right: calc(var(--spacing) / 2);
+				@include entry-icon;
 			}
 
 			&:focus-visible {
@@ -94,7 +81,7 @@ window#launcher {
 				}
 
 				&.description {
-					color: color-mix(in srgb, var(--fg) 70%, transparent);
+					color: fg-alpha(70%);
 					font-weight: normal;
 				}
 			}
@@ -114,7 +101,7 @@ window#launcher {
 				}
 
 				image {
-					-gtk-icon-shadow: 2px 2px var(--primary-bg);
+					-gtk-icon-shadow: $launch-icon-shadow;
 				}
 			}
 
@@ -125,7 +112,7 @@ window#launcher {
 					transparent
 				);
 				border-radius: var(--radius);
-				box-shadow: inset 0 0 0 var(--border-width) var(--border-color);
+				box-shadow: $inset-border;
 
 				label.title {
 					color: var(--fg);
@@ -134,7 +121,7 @@ window#launcher {
 		}
 
 		label.launch-hint {
-			color: color-mix(in srgb, var(--fg) 70%, transparent);
+			color: fg-alpha(70%);
 		}
 	}
 }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { with_hyprland_command } from "../helpers.ts"
+
+import { gnim } from "../helpers.ts"
 import { load_module } from "../load_module.ts"
 
 function application(entry, name, wm_class, executable, icon) {
@@ -14,14 +15,29 @@ function application(entry, name, wm_class, executable, icon) {
 }
 
 async function matcher() {
-	const module = await load_module("lib/apps.ts", {
-		"gi://AstalApps": { default: {} },
-		"gi://GioUnix": { default: {} },
-		"gi://GLib": { default: {} },
-		"$lib/hyprland": with_hyprland_command({ hyprland: {} }),
+	const module = await load_module("lib/app_matching.ts", {
+		ags: { ...gnim },
+		"gi://GLib": {
+			default: {
+				shell_parse_argv: (command) => [true, [command.split('"')[1], "%U"]],
+			},
+		},
 	})
 	return module.match_client_app
 }
+
+test("quoted Exec paths match the full executable basename", async () => {
+	const match = await matcher()
+	const app = application(
+		"other.desktop",
+		"Other",
+		"Other",
+		'"/opt/My Suite/editor" %U',
+		"",
+	)
+	assert.equal(match([app], { class: "editor" }), app)
+	assert.equal(match([app], { class: "My" }), null)
+})
 
 test("startup class, desktop ID, executable basename, and bounded title resolve the catalog app", async () => {
 	const match = await matcher()
@@ -36,7 +52,7 @@ test("startup class, desktop ID, executable basename, and bounded title resolve 
 	const editor = application(
 		"org.example.Editor.desktop",
 		"Editor",
-		"Editor",
+		"Unrelated",
 		"/usr/bin/editor %U",
 		"editor-symbolic",
 	)
@@ -140,7 +156,7 @@ test("title fallback rejects ambiguity and partial names", async () => {
 		null,
 	)
 	assert.equal(
-		match(apps, {
+		match(apps.slice(0, 1), {
 			class: "fl64.exe",
 			initialClass: "",
 			title: "FL Studio 21ish",
@@ -161,6 +177,7 @@ test("title fallback accepts every separator on either side and skips short name
 		title,
 		initialTitle: initial_title,
 	})
+
 	for (const title of [
 		"art.kra - Krita",
 		"Krita | art.kra",
@@ -171,6 +188,7 @@ test("title fallback accepts every separator on either side and skips short name
 	assert.equal(match(apps, window("Krita: art")), null)
 	assert.equal(match(apps, window("Vim")), null)
 	assert.equal(match(apps, window("", "Krita — art")), krita)
+
 	const by_entry = application("org.Tool.desktop", "Tool", "", "", "tool")
 	assert.equal(
 		match([by_entry], {

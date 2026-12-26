@@ -1,13 +1,15 @@
+import app from "$lib/app"
+
 import { createState } from "ags"
 
 import Gio from "gi://Gio"
 import GioUnix from "gi://GioUnix"
 import GLib from "gi://GLib"
 
-import app from "$lib/app"
 import env from "$lib/env"
 import { attempt, err, log_error, type result } from "$lib/result"
 
+const dbus_timeout_ms = 5000
 const [inhibited, set_inhibited] = createState(false)
 let lock: GioUnix.InputStream | null = null
 let pending = false
@@ -16,6 +18,7 @@ function release() {
 	const held = lock
 	lock = null
 	set_inhibited(false)
+
 	if (held)
 		log_error(
 			attempt(() => held.close(null)),
@@ -35,7 +38,7 @@ function take_lock(
 	const [reply, descriptors] = finished.value
 	const [handle] = reply.deep_unpack<[number]>()
 	const fd = descriptors?.steal_fds()[handle]
-	if (fd === undefined) return err(new Error("logind returned no lock"))
+	if (fd === undefined) return err("logind returned no lock")
 	return attempt(() => new GioUnix.InputStream({ fd, close_fd: true }))
 }
 
@@ -44,6 +47,7 @@ function hold(connection: Gio.DBusConnection, response: Gio.AsyncResult) {
 	const taken = take_lock(connection, response)
 	if (!log_error(taken, "sleep_inhibitor.acquire: Failed to inhibit sleep"))
 		return
+
 	lock = taken.value
 	set_inhibited(true)
 }
@@ -63,7 +67,7 @@ function request_lock(): result<void> {
 			]),
 			new GLib.VariantType("(h)"),
 			Gio.DBusCallFlags.NONE,
-			5000,
+			dbus_timeout_ms,
 			null,
 			null,
 			(connection, response) => hold(connection!, response),
@@ -76,6 +80,7 @@ function acquire() {
 	const requested = request_lock()
 	if (log_error(requested, "sleep_inhibitor.acquire: Failed to call logind"))
 		return
+
 	pending = false
 }
 

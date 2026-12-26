@@ -1,27 +1,27 @@
-import { createComputed, createRoot, createState, onCleanup } from "ags"
 import app from "$lib/app"
-import { Gtk } from "ags/gtk4"
 
-import { create_pages } from "./components/pages"
+import { createComputed, createRoot, createState, onCleanup } from "ags"
+import { Gtk } from "ags/gtk4"
 
 import icons from "$lib/icons"
 import { hyprland } from "$lib/hyprland"
-import { bind_stack_page } from "$lib/ui"
+import { bind_stack_page } from "$lib/gtk"
 import {
 	focus_client,
-	move_client_to_workspace_silent,
+	move_client_to_workspace,
 	raise_client,
 } from "$lib/windowing"
+import { collect_options, is_changed } from "$lib/option_schema"
 
-import { collect_options } from "$lib/options"
 import options, { scaled } from "$shell/options"
 
+import { create_pages } from "./components/pages"
+
 export namespace Settings {
+	const window_name = "settings-dialog"
 	const { SLIDE_LEFT_RIGHT } = Gtk.StackTransitionType
 	const { CENTER } = Gtk.Align
 	const { HORIZONTAL, VERTICAL } = Gtk.Orientation
-
-	let root: (() => void) | null = null
 
 	function settings_client() {
 		const app_id = app.get_application_id()
@@ -33,18 +33,19 @@ export namespace Settings {
 	async function bring_forward() {
 		const client = settings_client()
 		if (!client) return
+
 		const workspace = hyprland.focusedWorkspace?.id
 		if (workspace != null && client.workspace?.id !== workspace)
-			await move_client_to_workspace_silent(workspace, client)
+			await move_client_to_workspace(client, workspace)
 		await focus_client(client)
 		await raise_client(client)
 	}
 
 	function open_settings() {
-		const settings = ensure_window()
+		const settings = settings_window()
 		app.get_window("quicksettings")?.hide()
-		if (settings?.visible) void bring_forward()
-		else settings?.show()
+		if (settings.visible) void bring_forward()
+		else settings.show()
 	}
 
 	export function Button() {
@@ -58,22 +59,20 @@ export namespace Settings {
 	function Window() {
 		const pages = create_pages()
 		if (!pages.length) throw new Error("Settings has no pages")
+
 		const all_opts = collect_options(options)
 
 		const [current_page, set_current_page] = createState(pages[0].name)
 
-		const any_changed = createComputed(() =>
-			all_opts.some((opt) => opt() !== opt.get_default()),
-		)
+		const any_changed = createComputed(() => all_opts.some(is_changed))
 
 		function reset_all() {
 			all_opts.forEach((opt) => opt.reset())
 		}
-
 		return (
 			<Gtk.Window
 				title="Settings"
-				name="settings-dialog"
+				name={window_name}
 				class="settings-dialog"
 				application={app}
 				defaultHeight={scaled(600)}
@@ -97,7 +96,9 @@ export namespace Settings {
 						<box class="pager horizontal" $type="center">
 							{pages.map(({ name, icon_name }) => (
 								<button
-									class={current_page.as((v) => (v === name ? `active` : ""))}
+									class={current_page.as((value) =>
+										value === name ? `active` : "",
+									)}
 									valign={CENTER}
 									onClicked={() => set_current_page(name)}
 								>
@@ -113,7 +114,7 @@ export namespace Settings {
 							class="close"
 							$type="end"
 							valign={CENTER}
-							onClicked={() => app.get_window("settings-dialog")?.close()}
+							onClicked={() => app.get_window(window_name)?.close()}
 						>
 							<image iconName={icons.ui.close} useFallback />
 						</button>
@@ -132,21 +133,14 @@ export namespace Settings {
 		)
 	}
 
-	function ensure_window() {
-		const existing = app.get_window("settings-dialog")
-		if (existing) return existing
-
-		let window: Gtk.Window | null = null
-		root ??= createRoot((dispose) => {
-			window = Window() as Gtk.Window
-			return dispose
-		})
-		return window
+	function settings_window() {
+		return (
+			app.get_window(window_name) ?? createRoot(() => Window() as Gtk.Window)
+		)
 	}
 
 	export function preload() {
-		const window = ensure_window()
-		if (!window) return
+		const window = settings_window()
 		const [, width] = window.measure(HORIZONTAL, -1)
 		window.measure(VERTICAL, width)
 	}
